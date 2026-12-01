@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { addressBlock, isPublicHost } from "../src/server/hosts.ts";
 
-/** The hosts the server fetches avatars and link previews from. Nothing here looks up a name. */
+/** The hosts the server fetches members' Farcaster pictures from. Nothing here looks up a name. */
 
 function refuses(hosts: string[]) {
   for (const host of hosts) assert.equal(isPublicHost(host), false, host);

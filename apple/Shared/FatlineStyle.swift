@@ -6,18 +6,24 @@ enum FatlineStyle {
     static let secondary = adaptive(light: 0x54635A, dark: 0xAAB8AF)
     static let action = adaptive(light: 0x0A2F1D, dark: 0xC0D8C7)
     static let actionInk = adaptive(light: 0xFDFBF7, dark: 0x0A2F1D)
-    #if os(macOS)
-    // Increase Contrast darkens the two colors that only barely differ from the paper.
-    static let quiet = adaptive(light: 0xECEFE8, dark: 0x25342B, contrastLight: 0xD3DAD0, contrastDark: 0x3B4D41)
-    static let line = adaptive(light: 0xDFE4DC, dark: 0x3A493F, contrastLight: 0x7E8B82, contrastDark: 0x8A9A90)
-    static let outline = adaptive(light: 0xC5CEC6, dark: 0x506256, contrastLight: 0x7E8B82, contrastDark: 0x8A9A90)
-    static let danger = Color(nsColor: .systemRed)
-    #else
+    /// An @mention in a post: a green of its own, so it stands apart from the text in light mode too, where
+    /// `action` is ink (members' feedback, November 30, 2026; option B). 5.1:1 on paper, 10:1 on dark paper.
+    static let mention = adaptive(light: 0x1F7A4D, dark: 0x8FD3A8)
     static let quiet = adaptive(light: 0xECEFE8, dark: 0x25342B)
     static let line = adaptive(light: 0xDFE4DC, dark: 0x3A493F)
     static let outline = adaptive(light: 0xC5CEC6, dark: 0x506256)
     static let danger = Color(uiColor: .systemRed)
-    #endif
+
+    /// A hairline just inside every avatar, so a white picture doesn't melt into the paper.
+    /// Ink at low alpha, so it darkens a light picture's edge and lightens a dark one's in dark mode:
+    /// 18% in light, where 10% left a white picture's edge nearly gone (members' feedback, option B, picked
+    /// November 25, 2026), and still 10% in dark.
+    static let avatarRing = adaptiveInk(light: 0.18, dark: 0.1)
+    /// Feedback's speech bubble, as a share of its circle: the Feedback mockups' 22 pt glyph box in a 40 pt
+    /// face draws the bubble about 18 pt wide, which SF Symbols' text.bubble matches at 0.42 of the face.
+    static let feedbackGlyphShare: CGFloat = 0.42
+    /// A generated picture's letter (`GeneratedPicture`): paper's light color, on its gradient in light and dark alike.
+    static let pictureInk = Color(.sRGB, red: 253 / 255, green: 251 / 255, blue: 247 / 255)
 
     /// The top of the Mac's plus, which is lit from above and ends in `action`.
     static let actionLit = adaptive(light: 0x164631, dark: 0xD6E7DB)
@@ -27,52 +33,15 @@ enum FatlineStyle {
         case semibold = "SemiBold"
     }
 
-    #if os(macOS)
-    // Type scale: 28, 22, 14, and 12 only. The title bar draws titles in the system font.
-    static let bodySize: CGFloat = 14
-    static let display = font(28, .semibold, relativeTo: .largeTitle)
-    static let screenTitle = font(22, .semibold, relativeTo: .title2)
-    static let body = font(bodySize)
-    static let bodyStrong = font(bodySize, .semibold)
-    static let meta = font(12, relativeTo: .footnote)
-    static let metaStrong = font(12, .semibold, relativeTo: .footnote)
-    static let bodyLineSpacing: CGFloat = 3 // Puts 14-point Inter on 20-point lines.
-    static let plusGlyph = Font.system(size: 20, weight: .semibold)
-
-    static let avatarSize: CGFloat = 28
-    static let avatarGap: CGFloat = 10
-    static let avatarTopInset: CGFloat = 1
-    static let rowPadding: CGFloat = 11
-    static let headerHeight: CGFloat = 52
-    static let headerGap: CGFloat = 0
-    /// The feed stops growing at this width and stays centered.
-    static let columnMaxWidth: CGFloat = 620
-    static let compactButtonHeight: CGFloat = 30
-    static let regularButtonHeight: CGFloat = 40
-    static let buttonHitHeight: CGFloat = 0
-    static let outlineButtonHeight: CGFloat = 32
-    static let screenGutter: CGFloat = 32
-    static let screenTop: CGFloat = 24
-    static let screenBottom: CGFloat = 28
-    /// Link cards and pictures in posts.
-    static let cardRadius: CGFloat = 10
-    // Network marks: a rounded square with the network's first letter.
-    static let markRadiusRatio: CGFloat = 0.27
-    static let actionIconGap: CGFloat = 6
-    /// The floating plus over a feed.
-    static let plusSize: CGFloat = 48
-    /// The badge on an Activity row's avatar, and how far it hangs past the avatar's corner.
-    static let badgeSize: CGFloat = 16
-    static let badgeOverhang: CGFloat = 4
-    static let badgeGlyph = Font.system(size: 8, weight: .bold)
-    static let floatShadow = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(white: 0, alpha: 0.4) : NSColor(srgbRed: 10 / 255, green: 47 / 255, blue: 29 / 255, alpha: 0.2)
-    })
-    #else
-    // Type scale: 34, 24, 16, and 13 only. The titles at the top of Home, Activity, and Settings are
+    // Type scale: 34, 24, 16, 15, and 13 only. The titles at the top of Home, Activity, and Settings are
     // the system's large titles, in the system font.
     static let bodySize: CGFloat = 16
+    /// Posts: a feed's rows, an opened post, and a quoted one, names and times too. 15 since November 29,
+    /// 2026, from 16 (the Feed Density canvas's B): Inter at 15 sets as wide as X's 16, with the same
+    /// x-height, so a post wraps where it would on X. Everything else stays at `bodySize`.
+    static let postSize: CGFloat = 15
+    static let post = font(postSize)
+    static let postStrong = font(postSize, .semibold)
     static let display = font(34, .semibold, relativeTo: .largeTitle)
     static let screenTitle = font(24, .semibold, relativeTo: .title2)
     static let body = font(bodySize)
@@ -83,10 +52,16 @@ enum FatlineStyle {
     /// The glyph at the start of a row in Settings, in the avatar's column.
     static let rowGlyph = Font.system(size: 20, weight: .regular)
 
-    static let avatarSize: CGFloat = 40
-    static let avatarGap: CGFloat = 12
+    /// 44 since November 25, 2026, from 40 (members' feedback).
+    static let avatarSize: CGFloat = 44
+    /// 8 since November 29, 2026, from 12 (Feed Density B), in every row, so the text column stays one
+    /// keyline: 68, where X's is 65.
+    static let avatarGap: CGFloat = 8
     static let avatarTopInset: CGFloat = 4 // Puts the avatar's top just above the username's letters.
     static let rowPadding: CGFloat = 12
+    /// Above a post's name in a feed or under a post: 8, so the avatar's top sits 12 under the rule above,
+    /// as on X (Feed Density B). An opened post keeps `rowPadding`.
+    static let postTop: CGFloat = 8
     static let headerHeight: CGFloat = 44
     static let headerGap: CGFloat = 10
     static let compactButtonHeight: CGFloat = 32
@@ -105,6 +80,10 @@ enum FatlineStyle {
     static let tabBarHeight: CGFloat = 62 // layout-ok: the system's tab bar, which the app doesn't set
     static let tabBarInset: CGFloat = 21 // layout-ok: the system's tab bar inset, which the app doesn't set
     static let composeGlyph = Font.system(size: 20, weight: .medium)
+    /// A 20-point glyph's box in a 62 glass control. A capsule keeps it this far in from its end, right
+    /// where it sits centered in the 62 circle, as your story's eye sits where Like's heart does.
+    static let glassGlyphBox: CGFloat = 24
+    static let glassGlyphInset = (tabBarHeight - glassGlyphBox) / 2
     /// The badge on an Activity row's avatar, and how far it hangs past the avatar's corner.
     static let badgeSize: CGFloat = 20
     static let badgeOverhang: CGFloat = 4
@@ -117,9 +96,13 @@ enum FatlineStyle {
     // Network marks: a rounded square with the network's first letter. 12 at 40 points.
     static let markRadiusRatio: CGFloat = 0.3
     static let actionIconGap: CGFloat = 8
-    /// A sheet's header, such as the composer's, and the bar along its bottom.
-    static let sheetHeaderHeight: CGFloat = 56
+    /// The bar along the bottom of a sheet, such as the composer's.
     static let sheetBarHeight: CGFloat = 52
+    /// Inside a sheet only as tall as what's in it, such as "Sign in on the web?": the room on every side.
+    /// iOS lays such a sheet out at the screen's width and shows it at 96%, 8 in from the sides and the
+    /// bottom, with bottom corners that follow the screen's. This far in, a 44-point capsule's round ends
+    /// sit about where the sheet's corners curve (the canvas's option A, as built November 25, 2026).
+    static let fittedSheetInset: CGFloat = 32
     /// Pictures in the composer are squares this size, and a link card beside one matches its height.
     static let attachmentSide: CGFloat = 140
     /// The × on an attachment: a circle this size in a 44-point target.
@@ -136,18 +119,100 @@ enum FatlineStyle {
     /// A picture in that row keeps its shape between these, width over height. Past them it's cropped.
     static let pictureRowTallest: CGFloat = 3 / 4
     static let pictureRowWidest: CGFloat = 1
-    /// One picture fills the column, cropped when it's taller than this, width over height.
-    static let singlePictureTallest: CGFloat = 4 / 5
+    /// One picture in a post shows whole at its own shape, as on X: the column's width, or narrower so
+    /// it's no taller than this. The web's `--single-picture`.
+    static let singlePictureHeight: CGFloat = 512
+    /// The tallest that one picture's shape gets, width over height. Past it, it's cropped.
+    static let singlePictureTallest: CGFloat = 1 / 2
     /// Activity, as on X: the people's pictures, overlapping a little, and your post's picture at the
     /// trailing edge.
     static let activityAvatarSize: CGFloat = 32
+    /// The Lobby's bubbles (the Lobby refinements canvas, C, picked November 30, 2026): 18 round, the
+    /// corner by the face 4 on a run's last bubble, and at least 48 kept clear on the far side.
+    static let lobbyBubbleRadius: CGFloat = 18
+    static let lobbyBubbleTail: CGFloat = 4
+    static let lobbyBubbleInset: CGFloat = 48
     static let activityAvatarOverlap: CGFloat = 4
     static let activityPictureSize: CGFloat = 64
-    #endif
+    /// The app's icon in Activity's Fatline row, where avatars sit: a network mark's corner at that size
+    /// (the Inbox and Ship canvas's App3Activity, November 30, 2026). It was 8, at the pictures' 32.
+    static let appIconRadius = avatarSize * markRadiusRatio
+    /// 20-point glyphs: an opened post's Reply, Like, and Share, as on X, the reply card's Photo, and a
+    /// toast's check.
+    static let bigGlyph = Font.system(size: 20, weight: .regular)
+    /// The reply card's glass. The Reply pill sits 12 in from its corner, so 28 keeps the two
+    /// concentric: 28 − 12 is the pill's 16.
+    static let glassCardRadius: CGFloat = 28
+    /// A picture in the reply card: a small square, with the attachment's × on its corner.
+    static let replyAttachmentSide: CGFloat = 64
+    /// A feed stack's line, down the avatar column from one post to the next (docs/FEED-THREADING.md):
+    /// its width, and the room it leaves above and below each avatar. Dotted through "Show more".
+    static let threadLineWidth: CGFloat = 2
+    static let threadLineGap: CGFloat = 4
+    /// "Show more" in a stack: a row a finger can hit.
+    static let showMoreHeight: CGFloat = 44
+    /// A network's welcome, Glazier's welcome pattern (glazierui.com/l/welcome/wide-cover-tint): the
+    /// network's mark, each line's symbol tile and its corner, the tile to its text, the screen's sides
+    /// and bottom, its top, between the mark, title, lines and button, and between the lines.
+    static let welcomeMark: CGFloat = 72
+    /// The network's mark alone, which the app switcher shows of a network that leaves its posts out
+    /// (SwitcherCover): the launch splash's mark size.
+    static let switcherMark: CGFloat = 120
+    /// How long it takes to fade once the app is back.
+    static let switcherCoverFade = 0.2
+    static let welcomeTile: CGFloat = 44
+    static let welcomeTileRadius: CGFloat = 12
+    static let welcomeTileGap: CGFloat = 16
+    static let welcomeMargin: CGFloat = 32
+    static let welcomeTop: CGFloat = 64
+    static let welcomeSection: CGFloat = 32
+    static let welcomeLines: CGFloat = 24
+    /// The first run's screens in a navigation stack, which has a bar: the welcome's top, less the bar,
+    /// so a title sits where it does on the welcome, which has none.
+    static let firstRunTop: CGFloat = welcomeTop - headerHeight
+    /// The first run's picture step (the relaunch canvas, 4 Picture): your generated picture, and the
+    /// room around it and the feed row under it.
+    static let firstRunPicture: CGFloat = 96
+    static let firstRunPictureGap: CGFloat = 48
+    /// A symbol alone in the welcome's 72-point mark, such as the passkey step's key.
+    static let welcomeMarkGlyph = Font.system(size: 32, weight: .regular)
+    /// Stories (row A on the Stories canvas): each ring is `profilePictureSize` across, a story you
+    /// haven't seen drawn this wide in `action`, with this gap to the face inside; one you've seen is a
+    /// hairline in `outline`, and the face stays the same size.
+    static let storyRing: CGFloat = 2
+    static let storyRingGap: CGFloat = 2
+    static let storyFace = profilePictureSize - 2 * (storyRing + storyRingGap)
+    /// A text story's one green, the canvas's, with paper text, whatever the app's appearance. A
+    /// caption sits on the darker green over a picture.
+    static let storyPaper = Color(uiColor: rgb(0x17462F))
+    static let storyText = Color(uiColor: rgb(0xFDFBF7))
+    static let storyCaption = Color(uiColor: rgb(0x0A2F1D)).opacity(0.72)
+    /// A story you liked, and a liker in Seen by: pink, so it stands out on the viewer's dark glass, where
+    /// the app's green disappears (members' feedback, November 25, 2026).
+    static let storyLiked = Color(uiColor: .systemPink)
+    /// A viewer's progress bars, one per story: their height and the gap between them.
+    static let storyBar: CGFloat = 2
+    /// The fade behind a story's header and tools over a picture, from the sheet's edge (the canvas's
+    /// refined A: 16 to the bar, its 44, and room for its shadow).
+    static let storyFade: CGFloat = 124 // layout-ok: the canvas's fade, measured from the sheet's edge, not a gap
+    /// Post | Story in the composer's bar: two segments this wide in a 44-point glass capsule.
+    static let modeSegmentWidth: CGFloat = 80
+    /// A picture in the story composer's strip (Composer v2, A3): 3:4, with a small corner and, on the
+    /// one showing, a ring this wide outside it.
+    static let storyThumbWidth: CGFloat = 36
+    static let storyThumbHeight: CGFloat = 48
+    static let storyThumbRadius: CGFloat = 8
+    static let storyThumbRing: CGFloat = 2
 
     // Grid: content runs from the gutter to the mirrored right gutter. Text in lists starts at textColumn.
     static let gutter: CGFloat = 16
     static let textColumn = gutter + avatarSize + avatarGap
+    /// A toast, and the composer's first-post tip, which shares its look: the corner, the room inside,
+    /// and the glyph, whose gap puts the text on the text column when the card sits on the gutter.
+    static let toastRadius: CGFloat = 14
+    static let toastPadding: CGFloat = 12
+    static let toastGlyph: CGFloat = 20
+    static let toastGlyphGap = textColumn - gutter - toastPadding - toastGlyph
 
     // Inside a post: name to text, and text to whatever is under it.
     static let castGap: CGFloat = 4
@@ -169,6 +234,16 @@ enum FatlineStyle {
     /// The unread dot on a mark or the Activity button, with a paper ring so it reads on anything.
     static let unreadDot: CGFloat = 7
     static let unreadRing: CGFloat = 2
+    /// A quoted post in a network, option A on the canvas's Quote posts page: the author's picture on
+    /// the name's line, the text cut at six lines, and its first picture to the card's edges at 16:9.
+    static let quoteAvatarSize: CGFloat = 20
+    static let quoteLines = 6
+    static let quotePictureRatio: CGFloat = 16 / 9
+    /// The bar in a hidden name's place, in a screenshot of a network that leaves names out
+    /// (ScreenshotHiding), centered on the name's line.
+    static let hiddenNameHeight: CGFloat = 16
+    /// The eye in a hidden picture's place, as a share of the picture's circle.
+    static let hiddenPictureGlyphShare: CGFloat = 0.5
 
     // A symbol next to text takes that text's font. These are the exceptions: the glyphs that stand
     // alone as a control, and body-size marks in a fixed frame, which can't grow with Dynamic Type.
@@ -178,26 +253,21 @@ enum FatlineStyle {
         .custom("Inter-\(weight.rawValue)", size: size, relativeTo: textStyle)
     }
 
-    #if os(macOS)
-    private static func adaptive(light: UInt32, dark: UInt32, contrastLight: UInt32? = nil, contrastDark: UInt32? = nil) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            switch appearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]) {
-            case .accessibilityHighContrastAqua: rgb(contrastLight ?? light)
-            case .accessibilityHighContrastDarkAqua: rgb(contrastDark ?? dark)
-            case .darkAqua: rgb(dark)
-            default: rgb(light)
-            }
-        })
+    /// A generated picture's letter, at the size its circle gives it (`GeneratedPicture.letterSize`). Fixed,
+    /// since the circle doesn't grow with Dynamic Type.
+    static func pictureLetter(size: CGFloat) -> Font {
+        .custom("Inter-\(Weight.semibold.rawValue)", fixedSize: size)
     }
 
-    private static func rgb(_ value: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat((value >> 16) & 255) / 255,
-                green: CGFloat((value >> 8) & 255) / 255,
-                blue: CGFloat(value & 255) / 255, alpha: 1)
-    }
-    #else
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
         Color(uiColor: UIColor { rgb($0.userInterfaceStyle == .dark ? dark : light) })
+    }
+
+    /// `ink` at one alpha in light and another in dark.
+    private static func adaptiveInk(light: CGFloat, dark: CGFloat) -> Color {
+        Color(uiColor: UIColor {
+            $0.userInterfaceStyle == .dark ? rgb(0xF0F1E9).withAlphaComponent(dark) : rgb(0x0A2F1D).withAlphaComponent(light)
+        })
     }
 
     private static func rgb(_ value: UInt32) -> UIColor {
@@ -205,7 +275,6 @@ enum FatlineStyle {
                 green: CGFloat((value >> 8) & 255) / 255,
                 blue: CGFloat(value & 255) / 255, alpha: 1)
     }
-    #endif
 }
 
 /// A one-pixel rule. A 0.5-point line alternates between one and two pixels on 3x screens.
@@ -223,12 +292,6 @@ struct FatlineDivider: View {
 
 extension View {
     func fatlineTitle(_ text: String) -> some View {
-        #if os(macOS)
-        // The Mac title bar draws the title itself, in the system font.
-        navigationTitle(text)
-            .toolbarBackground(FatlineStyle.paper, for: .windowToolbar)
-            .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
-        #else
         // Small and centered in the system font, as in Messages, in the app's green. The system's title
         // can't take a color without changing the bar's appearance, so the bar's middle holds our own,
         // and `navigationTitle` stays for the back button and VoiceOver.
@@ -243,21 +306,14 @@ extension View {
                         .accessibilityAddTraits(.isHeader)
                 }
             }
-        #endif
     }
 }
 
 extension View {
     /// For a step whose title is in the content, so the bar only holds the back button.
     func fatlineStepBar() -> some View {
-        #if os(macOS)
-        navigationTitle("")
-            .toolbarBackground(FatlineStyle.paper, for: .windowToolbar)
-            .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
-        #else
         navigationBarTitleDisplayMode(.inline)
             .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-        #endif
     }
 
     /// Keeps a step's main button in the same place from screen to screen.

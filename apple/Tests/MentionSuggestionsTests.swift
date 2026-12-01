@@ -1,7 +1,7 @@
 import XCTest
 @testable import Fatline
 
-/// Typing @ in a network's composer suggests its members.
+/// Typing @ in a network's composer or reply card suggests its members.
 final class MentionSuggestionsTests: XCTestCase {
     private func member(_ fid: UInt64, _ username: String, _ name: String = "", muted: Bool = false) -> NetworkMember {
         NetworkMember(fid: fid, username: username, displayName: name, bio: "", role: "member", joined: 0, muted: muted)
@@ -24,6 +24,28 @@ final class MentionSuggestionsTests: XCTestCase {
         XCTAssertNil(query("mail me at sam@example"))
         XCTAssertNil(query("@sana "))
         XCTAssertNil(query("@sa!"))
+    }
+
+    func testFeedbackComesFirstWhenTheNetworkHasItOn() {
+        let members = [member(2, "felix", "Felix Moreau"), member(3, "fern"), member(4, "sana")]
+        func usernames(_ typed: String, feedback: Bool) -> [String] {
+            MentionSuggestions.members(matching: typed, in: members, you: 1, talkedWith: [:], feedback: feedback).map(\.username)
+        }
+        XCTAssertEqual(usernames("fe", feedback: true), ["feedback", "felix", "fern"])
+        XCTAssertEqual(usernames("", feedback: true), ["feedback", "felix", "fern"], "still three in all")
+        XCTAssertEqual(usernames("fe", feedback: false), ["felix", "fern"])
+        XCTAssertEqual(usernames("fel", feedback: true), ["felix"], "only while what's typed could be it")
+    }
+
+    func testFeedbackOnlyStartsAPost() {
+        func starts(_ text: String) -> Bool {
+            guard let found = MentionSuggestions.query(in: text, caret: text.endIndex) else { return false }
+            return MentionSuggestions.startsPost(text, before: found.range)
+        }
+        XCTAssertTrue(starts("@fe"))
+        XCTAssertTrue(starts("\n  @fe"))
+        XCTAssertFalse(starts("thanks @fe"))
+        XCTAssertFalse(starts("hi\n@fe"))
     }
 
     func testTheCaretDecides() {
@@ -76,5 +98,25 @@ final class MentionSuggestionsTests: XCTestCase {
             post(2, 15, parentFid: 1),  // 2 again, later
         ], you: 1)
         XCTAssertEqual(talked, [2: 15, 3: 7, 4: 9, 5: 11])
+    }
+
+    func testInAReplyTheConversationComesFirstThenWhomYouTalkedWith() {
+        let members = [member(2, "amy"), member(3, "bea"), member(4, "cal"), member(5, "dee")]
+        let order = MentionSuggestions.members(matching: "", in: members, you: 1, talkedWith: [4: 20, 3: 10],
+                                               inConversation: [5: 2]).map(\.username)
+        XCTAssertEqual(order, ["dee", "cal", "bea"])
+    }
+
+    func testInConversationPutsWhomItAnswersFirstAndLeavesOutYouDeletedAndHidden() {
+        func post(_ fid: UInt64, _ time: Int64, deleted: Bool = false, hidden: Bool = false) -> NetworkPost {
+            var post = NetworkPost(hash: "0x\(time)", fid: fid, time: time, text: "", mentions: [], parent: nil, parentFid: nil,
+                                   embeds: [], replies: 0, likes: 0, liked: false, deleted: deleted)
+            post.hidden = hidden
+            return post
+        }
+        let posts = [post(2, 5), post(3, 7), post(1, 9), post(2, 11), post(4, 13, deleted: true), post(5, 15, hidden: true)]
+        XCTAssertEqual(MentionSuggestions.inConversation(posts, answering: 3, you: 1), [2: 11, 3: .max])
+        XCTAssertEqual(MentionSuggestions.inConversation(posts, answering: 1, you: 1), [2: 11, 3: 7])
+        XCTAssertEqual(MentionSuggestions.inConversation([], answering: 6, you: 1), [6: .max])
     }
 }

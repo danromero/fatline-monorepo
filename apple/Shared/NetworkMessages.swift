@@ -6,7 +6,34 @@ import Foundation
 enum NetworkMessages {
     static let maxCharacters = 280
     static let maxTextBytes = 1024
-    static let maxEmbeds = 2
+    /// A post's attachments, as docs/NETWORK.md has them: up to 10 pictures, and up to 2 links or quoted
+    /// posts besides. A network from before November 25, 2026 doesn't say how many pictures it takes in
+    /// `GET /network`, and takes `olderMaxEmbeds` attachments in all.
+    static let maxPictures = 10
+    static let maxLinks = 2
+    static let maxEmbeds = maxPictures + maxLinks
+    static let olderMaxEmbeds = 2
+
+    /// How many pictures a post can have on a network that says it takes `networkPictures`, never more
+    /// than this app shows. Nil is a network from before the limit went up: two attachments in all, so
+    /// one fewer picture beside a link.
+    static func pictureLimit(network networkPictures: Int?, link: Bool) -> Int {
+        guard let networkPictures else { return olderMaxEmbeds - (link ? 1 : 0) }
+        return min(max(networkPictures, 0), maxPictures)
+    }
+
+    /// Whether a link card still fits beside `pictures` pictures. Always, where links have their own room.
+    static func hasRoomForLink(pictures: Int, network networkPictures: Int?) -> Bool {
+        networkPictures != nil || pictures < olderMaxEmbeds
+    }
+
+    /// What the composer says when a post can take no more pictures.
+    static func pictureLimitText(network networkPictures: Int?) -> String {
+        guard networkPictures != nil else { return "A post can have two attachments." }
+        let limit = pictureLimit(network: networkPictures, link: false)
+        if limit == 0 { return "Pictures are off on this network." }
+        return limit == 1 ? "A post can have 1 picture." : "A post can have \(limit) pictures."
+    }
 
     enum Embed: Equatable {
         case link(String)
@@ -48,6 +75,26 @@ enum NetworkMessages {
             }
             body.bytes(6, encoded.data)
         }
+        return try SnapchainMessage.sign(type: 1, field: 5, body: body.data, fid: fid, key: key, date: date, network: nil)
+    }
+
+    /// A story (NetworkStories): one line of text, one picture this network has (`https://<host>/m/<id>`),
+    /// or both, marked as a story in `parent_url` (7). Fields 4, 6, and 7 in that order, with no mentions,
+    /// as the network's `makeStory` writes them.
+    static func story(fid: UInt64, text: String, image: String?, key: Curve25519.Signing.PrivateKey,
+                      date: Date = .now) throws -> SnapchainMessage {
+        guard let line = NetworkStories.text(text), !line.isEmpty || image != nil, line.utf8.count <= maxTextBytes else {
+            throw PostingError.invalidCast
+        }
+        var body = Protobuf()
+        if !line.isEmpty { body.bytes(4, Data(line.utf8)) }
+        if let image {
+            guard image.hasPrefix("https://"), image.contains("/m/"), image.utf8.count <= 256 else { throw PostingError.invalidCast }
+            var embed = Protobuf()
+            embed.bytes(1, Data(image.utf8))
+            body.bytes(6, embed.data)
+        }
+        body.bytes(7, Data(NetworkStories.mark.utf8))
         return try SnapchainMessage.sign(type: 1, field: 5, body: body.data, fid: fid, key: key, date: date, network: nil)
     }
 

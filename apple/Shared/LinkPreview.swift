@@ -11,6 +11,9 @@ struct LinkPreview: Sendable, Equatable {
     private static let maxBytes = 512 * 1024
     /// What a network takes for a preview's title or description: 300 characters on one line.
     static let maxText = 300
+    /// What Signal's link previews call themselves. Sites answer a messaging app's preview reader with
+    /// their tags, and it keeps Fatline's name and this device's system version from every linked site.
+    static let userAgent = "WhatsApp/2"
     @MainActor private static var cache: [URL: LinkPreview] = [:]
     /// No cookies and no cache, so a previewed site can't recognize this device from one preview to
     /// the next, and a redirect gets the same check as the link itself.
@@ -23,14 +26,23 @@ struct LinkPreview: Sendable, Equatable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 8
         configuration.timeoutIntervalForResource = 15
+        configuration.httpAdditionalHeaders = ["User-Agent": userAgent]
         return URLSession(configuration: configuration, delegate: CastImages.Redirects(), delegateQueue: nil)
     }()
+
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let titlePattern = try? NSRegularExpression(pattern: #"(?<=<title>)[^<]+"#, options: .caseInsensitive)
+    private static let metaTagPattern = try? NSRegularExpression(pattern: #"<meta\b((?:[^>"']++|"[^"]*+"|'[^']*+')*+)>"#, options: .caseInsensitive)
+    private static let metaAttributePattern = try? NSRegularExpression(pattern: #"([^\s"'=<>/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#)
+    private static let whitespacePattern = try? NSRegularExpression(pattern: #"\s+"#)
+    private static let entityPattern = try? NSRegularExpression(pattern: "&(?:#[xX]([0-9a-fA-F]{1,8})|#([0-9]{1,10})|(quot|apos|lt|gt|amp));")
+    private static let namedEntities = ["quot": "\"", "apos": "'", "lt": "<", "gt": ">", "amp": "&"]
 
     var isEmpty: Bool { title == nil && description == nil && image == nil }
 
     /// The first web address in the text, as `https`. Plain `http` stays text, since networks only carry secure links.
     static func firstLink(in text: String) -> URL? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
+        guard let detector = linkDetector else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         for match in detector.matches(in: text, range: range) {
             guard let url = match.url, let found = Range(match.range, in: text) else { continue }
@@ -43,6 +55,18 @@ struct LinkPreview: Sendable, Equatable {
             }
         }
         return nil
+    }
+
+    /// `text` without the link at its end when it's one of `links`, the links a card under the text
+    /// shows, as on X and the web (`shownText` in network/web). One typed without `https://` counts,
+    /// since the app sends it with. A link in the middle stays, and so does one with a full stop after it.
+    static func trimmingTrailing(links: [String], from text: String) -> String {
+        guard !links.isEmpty, let end = text.lastIndex(where: { !$0.isWhitespace }) else { return text }
+        let start = text[...end].lastIndex(where: \.isWhitespace).map { text.index(after: $0) } ?? text.startIndex
+        let last = String(text[start...end])
+        guard links.contains(where: { $0.caseInsensitiveCompare(last) == .orderedSame || $0.caseInsensitiveCompare("https://" + last) == .orderedSame })
+        else { return text }
+        return String(text[..<start].reversed().drop(while: \.isWhitespace).reversed())
     }
 
     /// Only HTTPS to a named public host, as for pictures, so typing a link can't make this device call
@@ -58,20 +82,16 @@ struct LinkPreview: Sendable, Equatable {
     /// Reads the page up to 512 KB and stops there, off the main thread, then reads its tags.
     private static func fetch(_ url: URL) async -> LinkPreview? {
         var request = URLRequest(url: url, timeoutInterval: 8)
-        request.setValue("text/html", forHTTPHeaderField: "accept")
-        guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
-        defer { bytes.task.cancel() }
-        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return nil }
-        var data = Data()
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count >= maxBytes { break }
-            }
-        } catch {
-            guard !data.isEmpty else { return nil }
-        }
-        guard let html = text(data) else { return nil }
+        request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "accept")
+        guard let (data, response) = try? await BoundedURLData.load(
+            request,
+            in: session,
+            maxBytes: maxBytes,
+            overflow: .truncate,
+            redirect: CastImages.allowedRedirect,
+            acceptStatus: { (200..<300).contains($0) },
+            cacheResponse: false
+        ), (200..<300).contains(response.statusCode), let html = text(data) else { return nil }
         // A relative picture is relative to where the page ended up, after any redirect.
         return parse(html, base: response.url ?? url)
     }
@@ -86,31 +106,48 @@ struct LinkPreview: Sendable, Equatable {
 
     /// `base` is the page's address, for a picture given relative to it.
     static func parse(_ html: String, base: URL? = nil) -> LinkPreview {
-        func content(_ names: [String]) -> String? {
-            for name in names {
-                let pattern = #"<meta[^>]+(?:property|name)\s*=\s*["']"# + NSRegularExpression.escapedPattern(for: name) + #"["'][^>]*>"#
-                guard let tag = html.range(of: pattern, options: [.regularExpression, .caseInsensitive]).map({ String(html[$0]) }),
-                      let attribute = tag.range(of: #"content\s*=\s*(["'])(.*?)\1"#, options: .regularExpression).map({ String(tag[$0]) })
-                else { continue }
-                let value = attribute.replacingOccurrences(of: #"^content\s*=\s*["']|["']$"#, with: "", options: .regularExpression)
-                if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return value }
-            }
-            return nil
-        }
+        let tags = metaTags(html)
         func meta(_ names: [String]) -> String? {
             for name in names {
-                if let value = content([name]).flatMap(clean) { return value }
+                if let value = tags[name].flatMap(clean) { return value }
             }
             return nil
         }
-        let title = meta(["og:title", "twitter:title"]) ?? html
-            .range(of: #"(?<=<title>)[^<]+"#, options: [.regularExpression, .caseInsensitive])
+        let title = meta(["og:title", "twitter:title"]) ?? titlePattern
+            .flatMap { $0.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)) }
+            .flatMap { Range($0.range, in: html) }
             .flatMap { clean(String(html[$0])) }
-        let image = content(["og:image", "og:image:url", "twitter:image"])
+        let image = ["og:image", "og:image:url", "twitter:image"].lazy.compactMap { tags[$0] }.first
             .map { decodeEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { URL(string: $0, relativeTo: base)?.absoluteURL }
             .flatMap { FeedCast.imageURL($0.absoluteString) }
         return LinkPreview(title: title, description: meta(["og:description", "twitter:description", "description"]), image: image)
+    }
+
+    /// Each `<meta>` tag's content under its `property` and its `name`, in lowercase. A name's first tag
+    /// with any content wins. Read attribute by attribute, so a value can run over lines or hold a `>`,
+    /// as a post's text does in x.com's `og:description`.
+    private static func metaTags(_ html: String) -> [String: String] {
+        guard let tag = metaTagPattern, let attribute = metaAttributePattern else { return [:] }
+        var found: [String: String] = [:]
+        for match in tag.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let inside = Range(match.range(at: 1), in: html) else { continue }
+            let attributes = String(html[inside])
+            var names: [String] = []
+            var content: String?
+            for part in attribute.matches(in: attributes, range: NSRange(attributes.startIndex..., in: attributes)) {
+                guard let key = Range(part.range(at: 1), in: attributes) else { continue }
+                let value = (2...4).lazy.compactMap { Range(part.range(at: $0), in: attributes) }.first.map { String(attributes[$0]) } ?? ""
+                switch attributes[key].lowercased() {
+                case "property", "name": names.append(value.lowercased())
+                case "content": content = content ?? value
+                default: break
+                }
+            }
+            guard let content, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            for name in names where found[name] == nil { found[name] = content }
+        }
+        return found
     }
 
     /// Entities decoded, then what a network refuses taken out (`networkText`).
@@ -150,8 +187,8 @@ struct LinkPreview: Sendable, Equatable {
         }
         var view = String.UnicodeScalarView()
         view.append(contentsOf: kept)
-        var cleaned = String(view)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let raw = String(view)
+        var cleaned = (whitespacePattern?.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: " ") ?? raw)
             .trimmingCharacters(in: .whitespaces)
         // Trimming can leave a selector at the start, which is one with nothing to vary.
         while let first = cleaned.unicodeScalars.first, isSelector(first) { cleaned.unicodeScalars.removeFirst() }
@@ -193,10 +230,7 @@ struct LinkPreview: Sendable, Equatable {
 
     /// Named and numeric entities, as pages write them in tags.
     static func decodeEntities(_ text: String) -> String {
-        guard text.contains("&"),
-              let entity = try? NSRegularExpression(pattern: "&(?:#[xX]([0-9a-fA-F]{1,8})|#([0-9]{1,10})|(quot|apos|lt|gt|amp));")
-        else { return text }
-        let named = ["quot": "\"", "apos": "'", "lt": "<", "gt": ">", "amp": "&"]
+        guard text.contains("&"), let entity = entityPattern else { return text }
         var decoded = ""
         var rest = text.startIndex
         for match in entity.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
@@ -204,7 +238,7 @@ struct LinkPreview: Sendable, Equatable {
             decoded += text[rest..<whole.lowerBound]
             rest = whole.upperBound
             if let name = Range(match.range(at: 3), in: text) {
-                decoded += named[String(text[name])] ?? ""
+                decoded += namedEntities[String(text[name])] ?? ""
                 continue
             }
             let hex = Range(match.range(at: 1), in: text)

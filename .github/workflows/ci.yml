@@ -2,39 +2,26 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    paths:
+      - "network/**"
+      - ".github/workflows/ci.yml"
   pull_request:
-  schedule:
-    - cron: "17 9 * * *"
+    paths:
+      - "network/**"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
+
+# Runs only when its own code changes, or by hand.
+# Pushing again cancels the run still going on the same branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  server:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: server
-    env:
-      SERVER_URL: ${{ secrets.SERVER_URL }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: server/package-lock.json
-      - run: npm ci
-      - run: npm audit --omit=dev --audit-level=high
-      - run: npm test
-      - run: shellcheck check.sh
-      - run: npx wrangler deploy --dry-run
-      # Set the SERVER_URL repository secret to check a live server every day.
-      - name: Check the live server
-        if: env.SERVER_URL != '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        run: ./check.sh "$SERVER_URL"
-
   network:
     runs-on: ubuntu-latest
     defaults:
@@ -51,22 +38,6 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm test
+      # The web app's first view, as built by the tests, stays under its size limits.
+      - run: npm run size
       - run: npx wrangler deploy --dry-run
-
-  chrome:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: chrome
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: chrome/package-lock.json
-      - run: npm ci
-      - run: npm audit --omit=dev --audit-level=high
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build

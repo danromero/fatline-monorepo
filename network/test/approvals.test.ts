@@ -1,50 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { hashTypedData, recoverTypedDataAddress } from "viem";
-import { approveDevice, approveNetworkKey, custodyAddress, Ed25519Key, signSession } from "../client/keys.ts";
-import { deviceKeyTypedData, networkHost, networkKeyText, networkOrigin, parseInvite, sessionText } from "../src/protocol/approvals.ts";
+import { approveNetworkKey, Ed25519Key, signSession } from "../client/keys.ts";
+import type { Identity } from "../client/keys.ts";
+import { networkHost, networkKeyText, networkOrigin, parseInvite, sessionText } from "../src/protocol/approvals.ts";
 import { fromHex, toHex } from "../src/protocol/protobuf.ts";
-import { deviceApprover, deviceKeyDigest, networkApprovalIsValid, sessionSignatureIsValid } from "../src/protocol/verify.ts";
+import { networkApprovalIsValid, sessionSignatureIsValid } from "../src/protocol/verify.ts";
 
-// A well-known test phrase. Its first address holds nothing.
-const PHRASE = "test test test test test test test test test test test junk";
-const ADDRESS = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 const now = new Date("2026-11-11T12:00:00Z");
-
-describe("device key approval", () => {
-  test("the phrase gives the address the apps derive", () => {
-    assert.equal(custodyAddress(PHRASE), ADDRESS);
-    assert.equal(custodyAddress(`  ${PHRASE.toUpperCase().replaceAll(" ", "   ")}\n`), ADDRESS);
-  });
-
-  test("viem and the hand-written digest agree, and both recover the custody address", async () => {
-    const device = Ed25519Key.random();
-    const identity = await approveDevice(PHRASE, 3, device, now);
-    const typed = deviceKeyTypedData(3, device.publicKey, identity.approval.issuedAt);
-    assert.equal(toHex(deviceKeyDigest(3, device.publicKey, identity.approval.issuedAt)), hashTypedData(typed));
-
-    const signature = fromHex(identity.approval.signature)!;
-    assert.equal(signature.length, 65);
-    assert.ok([27, 28].includes(signature[64]!));
-    assert.equal((await recoverTypedDataAddress({ ...typed, signature: identity.approval.signature as `0x${string}` })).toLowerCase(), ADDRESS);
-    assert.equal(deviceApprover(3, device.publicKey, identity.approval), ADDRESS);
-  });
-
-  test("changing the FID, key, or time recovers someone else", async () => {
-    const device = Ed25519Key.random();
-    const { approval } = await approveDevice(PHRASE, 3, device, now);
-    assert.notEqual(deviceApprover(4, device.publicKey, approval), ADDRESS);
-    assert.notEqual(deviceApprover(3, Ed25519Key.random().publicKey, approval), ADDRESS);
-    assert.notEqual(deviceApprover(3, device.publicKey, { ...approval, issuedAt: approval.issuedAt + 1 }), ADDRESS);
-  });
-
-  test("malformed signatures recover nobody", () => {
-    const key = Ed25519Key.random().publicKey;
-    assert.equal(deviceApprover(3, key, { issuedAt: 1, signature: "0x1234" }), null);
-    assert.equal(deviceApprover(3, key, { issuedAt: 1, signature: "0x" + "00".repeat(64) + "1d" }), null);
-    assert.equal(deviceApprover(3, key, { issuedAt: 1, signature: "0x" + "00".repeat(64) + "1b" }), null);
-  });
-});
 
 describe("network keys and sessions", () => {
   test("the signed text is exactly what the spec shows", () => {
@@ -60,7 +22,7 @@ describe("network keys and sessions", () => {
   });
 
   test("a network key approval checks out only for its own network, FID, and keys", async () => {
-    const identity = await approveDevice(PHRASE, 3, Ed25519Key.random(), now);
+    const identity: Identity = { fid: 3, custody: "", device: Ed25519Key.random(), approval: { issuedAt: 0, signature: "" } };
     const networkKey = Ed25519Key.random();
     const approval = approveNetworkKey(identity, "friends.example.com", networkKey, now);
     const device = identity.device.publicKey;

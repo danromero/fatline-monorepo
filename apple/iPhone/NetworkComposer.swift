@@ -1,31 +1,44 @@
 import PhotosUI
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
-/// Writing a post in a network, as a sheet over its feed: up to 280 characters and two attachments.
-/// A link in the text becomes a card, which the post carries as its link while there's room, until the
-/// card's × takes it off and leaves the link as plain text. The sheet posts to the network it opened
-/// on, and names it, so a post can't land in another network by mistake. Its text is kept per network
-/// until the post is in. The draft looks like the post it becomes: your picture on the gutter, and the
-/// text, pictures, and link card in the feed's column. Typing @ suggests the network's members.
+/// Writing a post in a network, as a sheet over its feed: up to 280 characters, as many pictures as the
+/// network takes (`maxPictures`, 10 on a network that's updated), and a link card. A link in the text
+/// becomes a card, which the post carries as its link while there's room, until the card's × takes it
+/// off and leaves the link as plain text. The sheet posts to the network it opened on, and names it, so
+/// a post can't land in another network by mistake. Its text is kept per network until the post is in.
+/// The draft looks like the post it becomes: your picture on the gutter, and the text, pictures, and
+/// link card in the feed's column. Typing @ suggests the network's members. A link to a post in this
+/// network, pasted or typed, leaves the text and the post shows as its quote's card, with × to drop it:
+/// there's no Quote button (design/quote-posts-plan.md).
 struct NetworkComposer: View {
     let host: String
 
+    /// `story` opens on Story, as your face in the stories row does with none live.
+    init(host: String, story: Bool = false) {
+        self.host = host
+        _mode = State(initialValue: story && NetworkStories.available ? .story : .post)
+    }
+
     @Environment(NetworkModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
     @State private var text = ""
     /// The caret, for the @name being typed.
     @State private var selection: TextSelection?
     @State private var images: [NetworkImage] = []
     @State private var removedLinks: Set<URL> = []
+    /// The post this one quotes, once its link has left the text. It takes a link's place.
+    @State private var quote: NetworkPost?
+    /// Posts whose links stay in the text: not on the network, deleted, or the quote's × took them off.
+    @State private var unquotable: Set<String> = []
     /// The link card's title and description, with the link they were read for.
     @State private var preview: (link: URL, read: LinkPreview?)?
     @State private var sending = false
     @State private var failure: String?
     @State private var choosing = false
     @State private var picked: [PhotosPickerItem] = []
+    /// Picked photos still being made ready, which Post waits for.
+    @State private var preparing = 0
     /// The clipboard holds a picture, so Add Image offers Paste Picture. Asking doesn't read it.
     @State private var canPaste = UIPasteboard.general.hasImages
     /// The saved draft has been read, so saving won't write over it.
@@ -33,20 +46,35 @@ struct NetworkComposer: View {
     /// The post is in, so closing doesn't save its text again.
     @State private var posted = false
     @FocusState private var focused: Bool
+    /// Post or Story, where the network takes stories (NetworkStories).
+    @State private var mode: ComposerMode
 
     private var destination: NetworkMembership? { model.memberships.first { $0.host == host } }
     private var drafts: DraftStore { NetworkDrafts.store(for: host) }
     private var count: Int { NetworkMessages.characterCount(text) }
     private var over: Bool { count > NetworkMessages.maxCharacters }
-    /// The link card shows while there's room for it beside the pictures.
+    /// How many pictures this network says a post can have. Nil until it says, or if it never will.
+    private var networkPictures: Int? { host == model.selectedHost ? model.maxPictures : nil }
+    /// The link card shows while there's room for it beside the pictures and the quote. A link to a
+    /// post gets none: the page behind it says only "Fatline".
     private var link: URL? {
-        guard images.count < NetworkMessages.maxEmbeds else { return nil }
-        return LinkPreview.firstLink(in: text).flatMap { removedLinks.contains($0) ? nil : $0 }
+        guard NetworkMessages.hasRoomForLink(pictures: images.count + (quote == nil ? 0 : 1), network: networkPictures),
+              let found = LinkPreview.firstLink(in: text), PostLink(found) == nil else { return nil }
+        return removedLinks.contains(found) ? nil : found
     }
-    private var roomForImages: Int { NetworkMessages.maxEmbeds - images.count - (link == nil ? 0 : 1) }
+    private var roomForImages: Int {
+        max(NetworkMessages.pictureLimit(network: networkPictures, link: link != nil || quote != nil) - images.count, 0)
+    }
+    /// A link in the text to a post in this network, while there's room to quote it. A quote takes a
+    /// link's place.
+    private var quoteCandidate: (hash: String, range: Range<String.Index>)? {
+        guard quote == nil, NetworkMessages.hasRoomForLink(pictures: images.count, network: networkPictures),
+              let found = QuoteLinks.first(in: text, host: host), !unquotable.contains(found.link.hash) else { return nil }
+        return (found.link.hash, found.range)
+    }
     private var canSend: Bool {
-        !sending && destination != nil && !over
-            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty)
+        !sending && destination != nil && !over && preparing == 0
+            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty || quote != nil)
     }
     private var yourHandle: String { model.you?.handle ?? destination.map { model.handle(for: $0.fid) } ?? "" }
     private var yourPicture: URL? { model.you?.avatar.flatMap { FeedCast.networkMediaURL($0, host: host) } }
@@ -57,18 +85,32 @@ struct NetworkComposer: View {
     }
     /// The members it could be. The members are the network's that's showing, which is this one's.
     private var suggestions: [NetworkMember] {
-        guard let mention, let you = destination?.fid, host == model.selectedHost else { return [] }
-        return MentionSuggestions.members(matching: mention.name, in: model.members, you: you,
-                                          talkedWith: MentionSuggestions.talkedWith(in: model.posts, you: you))
+        guard let mention else { return [] }
+        return model.mentionSuggestions(matching: mention.name, for: host,
+                                        startsPost: MentionSuggestions.startsPost(text, before: mention.range))
     }
 
+    /// Who sees the post and how long it lasts, until your first post here from this device or the ×.
+    private var firstPostTip: NetworkFirstPostTip? { model.firstPostTip(for: host) }
+
+    /// Post | Story in the header, where this network's stories show.
+    private var offersStories: Bool { host == model.selectedHost && model.showsStories }
+
     var body: some View {
+        if mode == .story && offersStories {
+            StoryComposer(host: host, mode: $mode)
+        } else {
+            postComposer
+        }
+    }
+
+    private var postComposer: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     CastDivider()
                     HStack(alignment: .top, spacing: FatlineStyle.avatarGap) {
-                        CastAvatar(url: yourPicture, handle: yourHandle)
+                        CastAvatar(url: yourPicture, handle: yourHandle, generated: GeneratedPicture(handle: yourHandle))
                             .padding(.top, FatlineStyle.avatarTopInset)
                             .accessibilityHidden(true)
                         column
@@ -90,13 +132,22 @@ struct NetworkComposer: View {
                     let members = suggestions
                     if !members.isEmpty {
                         MentionList(members: members, host: host, pick: complete)
+                    } else if let tip = firstPostTip {
+                        FirstPostTip(tip: tip) { model.firstPostTipDone(host) }
+                            .padding(.horizontal, FatlineStyle.gutter)
+                            .padding(.bottom, FatlineStyle.gutter)
+                            .background(FatlineStyle.paper)
+                            .transition(.opacity)
                     }
                     bar
                 }
+                .animation(.snappy(duration: 0.28), value: firstPostTip)
             }
             .composerHeader(post: sending ? "Posting…" : "Post", canPost: canSend, working: sending, canCancel: !sending,
-                            cancel: cancel, send: send) {
-                if let destination {
+                            titleBackground: offersStories ? .hidden : .automatic, cancel: cancel, send: send) {
+                if offersStories {
+                    ComposerModePicker(mode: $mode)
+                } else if let destination {
                     ComposerTitle(name: destination.title, label: "Posting to \(destination.label)") {
                         NetworkMark(name: destination.title, icon: destination.icon, size: ComposerTitle<EmptyView>.markSize)
                     }
@@ -114,13 +165,33 @@ struct NetworkComposer: View {
                 loaded = true
             }
         }
+        // A post's link in the text becomes its quote once the network has the post. Until then, or if
+        // it doesn't, the link stays in the text as typed.
+        .task(id: quoteCandidate?.hash) {
+            guard let hash = quoteCandidate?.hash else { return }
+            guard let found = await model.quotable(hash) else {
+                if !Task.isCancelled { unquotable.insert(hash) }
+                return
+            }
+            guard !Task.isCancelled, quote == nil, let current = quoteCandidate, current.hash == hash else { return }
+            let removed = QuoteLinks.removing(current.range, from: text)
+            let caret = QuoteLinks.caret(removing: current.range, from: text, leaving: removed)
+            text = removed
+            selection = TextSelection(insertionPoint: caret)
+            quote = found
+            Platform.haptic(.pick)
+        }
         .task(id: text) {
             // A change to the text cancels this wait, so a save happens once typing pauses.
             do { try await Task.sleep(for: .seconds(0.5)) } catch { return }
             saveDraft()
         }
-        // Swiping the sheet down keeps the draft, as Cancel does.
-        .onDisappear(perform: saveDraft)
+        // Swiping the sheet down keeps the draft, as Cancel does. A post ends the tip once the sheet is
+        // gone, so it doesn't leave the sheet as it slides down.
+        .onDisappear {
+            saveDraft()
+            if posted { model.firstPostTipDone(host) }
+        }
         // One tick on going over the limit, the moment Post turns off.
         .onChange(of: over) { _, over in
             if over { Platform.haptic(.pick) }
@@ -130,15 +201,16 @@ struct NetworkComposer: View {
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             picked = []
-            Task { attach(await Self.images(from: items)) }
+            preparing += items.count
+            Task {
+                // Each shows as it's ready, so ten don't all wait for the last.
+                for item in items {
+                    if let image = await Self.image(from: item) { attach([image]) }
+                    preparing -= 1
+                }
+            }
         }
-        // Copying in this app or another one changes what Add Image offers.
-        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
-            canPaste = UIPasteboard.general.hasImages
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { canPaste = UIPasteboard.general.hasImages }
-        }
+        .clipboardHasPictures($canPaste)
     }
 
     /// The text, then pictures and the link card, in the feed's column beside your picture.
@@ -149,11 +221,31 @@ struct NetworkComposer: View {
                 .font(FatlineStyle.body)
                 .lineSpacing(FatlineStyle.bodyLineSpacing)
                 .focused($focused)
+                .pastesPictures(focused: focused, canPaste: canPaste, pasted)
                 // Focused as it appears, so the keyboard comes up with the sheet, not after it.
-                .onAppear { focused = true }
+                .onAppear {
+                    focused = true
+                    // A saved draft's caret at its end, once the field has focus: set before, the field put
+                    // it after the first letter, so typing went in there.
+                    DispatchQueue.main.async { selection = TextSelection(insertionPoint: text.endIndex) }
+                }
                 .accessibilityIdentifier("network-post-text")
-            if !images.isEmpty || link != nil {
-                attachments.padding(.top, FatlineStyle.gutter)
+            if !images.isEmpty || link != nil || quote != nil {
+                VStack(alignment: .leading, spacing: FatlineStyle.itemGap) {
+                    if !images.isEmpty || link != nil { attachments }
+                    if let quote {
+                        QuoteCard(quote: model.quote(of: quote), mediaHost: host,
+                                  trailingRoom: FatlineStyle.buttonHitHeight - FatlineStyle.groupGap)
+                            .overlay(alignment: .topTrailing) {
+                                RemoveAttachmentButton(label: "Remove quote") {
+                                    unquotable.insert(quote.hash.lowercased())
+                                    self.quote = nil
+                                    failure = nil
+                                }
+                            }
+                    }
+                }
+                .padding(.top, FatlineStyle.gutter)
             }
             if let failure {
                 Text(failure)
@@ -164,6 +256,7 @@ struct NetworkComposer: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .avatarColumn()
     }
 
     /// Puts in the member's whole @username and a space, with the caret after it.
@@ -176,37 +269,64 @@ struct NetworkComposer: View {
     }
 
     /// Pictures, then the link card while there's room: a full-width card on its own, or one as tall as
-    /// a picture beside it.
-    private var attachments: some View {
-        HStack(alignment: .top, spacing: FatlineStyle.itemGap) {
-            ForEach(images) { image in
-                Image(decorative: image.thumbnail, scale: 1)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFill()
-                    .frame(width: FatlineStyle.attachmentSide, height: FatlineStyle.attachmentSide)
-                    .clipShape(.rect(cornerRadius: FatlineStyle.cardRadius, style: .continuous))
-                    .accessibilityElement()
-                    .accessibilityLabel("Picture")
-                    .overlay(alignment: .topTrailing) {
-                        RemoveAttachmentButton(label: "Remove picture") {
-                            images.removeAll { $0.id == image.id }
-                            failure = nil
-                        }
-                    }
+    /// a picture beside it. Two or more pictures swipe sideways in a row, as the feed's do, with the
+    /// card under them.
+    @ViewBuilder private var attachments: some View {
+        if images.count > 1 {
+            VStack(alignment: .leading, spacing: FatlineStyle.itemGap) {
+                pictureRow
+                if let link { linkCard(link, beside: false) }
             }
-            if let link {
-                ComposerLinkCard(url: link, preview: preview?.link == link ? preview?.read : nil, beside: !images.isEmpty) {
-                    removedLinks.insert(link)
-                }
-                .task(id: link) {
-                    // Typing changes the link letter by letter, so a page read for an earlier one is dropped.
-                    let read = await LinkPreview.load(link)
-                    if !Task.isCancelled { preview = (link, read) }
-                }
+        } else {
+            HStack(alignment: .top, spacing: FatlineStyle.itemGap) {
+                ForEach(images) { thumbnail($0) }
+                if let link { linkCard(link, beside: !images.isEmpty) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// From the text column off the screen's edge, and under your picture once swiped, as the feed's row.
+    /// Under a line or less of text, it keeps to the column instead of swiping over your picture.
+    private var pictureRow: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: FatlineStyle.itemGap) {
+                ForEach(images) { thumbnail($0) }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .scrollIndicators(.hidden)
+        .frame(height: FatlineStyle.attachmentSide)
+        .pastColumn(FatlineStyle.textColumn, clearingAvatar: true)
+    }
+
+    private func thumbnail(_ image: NetworkImage) -> some View {
+        Image(decorative: image.thumbnail, scale: 1)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFill()
+            .frame(width: FatlineStyle.attachmentSide, height: FatlineStyle.attachmentSide)
+            .clipShape(.rect(cornerRadius: FatlineStyle.cardRadius, style: .continuous))
+            .accessibilityElement()
+            .accessibilityLabel("Picture")
+            .overlay(alignment: .topTrailing) {
+                RemoveAttachmentButton(label: "Remove picture") {
+                    images.removeAll { $0.id == image.id }
+                    failure = nil
+                }
+            }
+    }
+
+    private func linkCard(_ link: URL, beside: Bool) -> some View {
+        ComposerLinkCard(url: link, preview: preview?.link == link ? preview?.read : nil, beside: beside) {
+            removedLinks.insert(link)
+        }
+        .task(id: link) {
+            // Read once for each link, even as the card moves from beside a picture to under the row.
+            guard preview?.link != link else { return }
+            // Typing changes the link letter by letter, so a page read for an earlier one is dropped.
+            let read = await LinkPreview.load(link)
+            if !Task.isCancelled { preview = (link, read) }
+        }
     }
 
     /// Add Image on the gutter, and from 250 characters the count on the trailing gutter.
@@ -214,26 +334,29 @@ struct NetworkComposer: View {
         VStack(spacing: 0) {
             FatlineDivider()
             HStack(spacing: FatlineStyle.itemGap) {
-                Menu {
-                    Button("Photo Library", systemImage: "photo.on.rectangle") { choosing = true }
-                    if canPaste {
-                        Button("Paste Picture", systemImage: "doc.on.clipboard", action: paste)
+                // A network deployed without a place to keep pictures takes none, so there's no button.
+                if networkPictures != 0 {
+                    Menu {
+                        Button("Photo Library", systemImage: "photo.on.rectangle") { choosing = true }
+                        if canPaste {
+                            Button("Paste Picture", systemImage: "doc.on.clipboard", action: paste)
+                        }
+                    } label: {
+                        Image(systemName: "photo")
+                            .font(.system(size: FatlineStyle.bodySize)) // layout-ok: a 20-point glyph standing alone, as on the canvas
+                            .foregroundStyle(roomForImages > 0 ? FatlineStyle.secondary : FatlineStyle.outline)
+                            .frame(width: FatlineStyle.buttonHitHeight, height: FatlineStyle.buttonHitHeight)
+                            .contentShape(.rect)
                     }
-                } label: {
-                    Image(systemName: "photo")
-                        .font(.system(size: FatlineStyle.bodySize)) // layout-ok: a 20-point glyph standing alone, as on the canvas
-                        .foregroundStyle(roomForImages > 0 ? FatlineStyle.secondary : FatlineStyle.outline)
-                        .frame(width: FatlineStyle.buttonHitHeight, height: FatlineStyle.buttonHitHeight)
-                        .contentShape(.rect)
-                }
-                .menuStyle(.button)
-                // Photo Library first, read from the top, wherever the menu opens.
-                .menuOrder(.fixed)
-                .buttonStyle(.plain)
+                    .menuStyle(.button)
+                    // Photo Library first, read from the top, wherever the menu opens.
+                    .menuOrder(.fixed)
+                    .buttonStyle(.plain)
 
-                .disabled(roomForImages == 0 || sending)
-                .accessibilityLabel(roomForImages > 0 ? "Add Image" : "Add Image, two attachments is the limit")
-                .accessibilityIdentifier("network-add-image")
+                    .disabled(roomForImages == 0 || sending)
+                    .accessibilityLabel(roomForImages > 0 ? "Add Image" : "Add Image. \(NetworkMessages.pictureLimitText(network: networkPictures))")
+                    .accessibilityIdentifier("network-add-image")
+                }
                 Spacer(minLength: FatlineStyle.itemGap)
                 if count >= NetworkMessages.maxCharacters - 30 {
                     Text("\(count) / \(NetworkMessages.maxCharacters)")
@@ -251,26 +374,27 @@ struct NetworkComposer: View {
         .background(FatlineStyle.paper)
     }
 
-    /// Nothing comes back when the picture can't be read, or when Don't Allow answered iOS's question.
     private func paste() {
-        Task {
-            let pasted = await Self.pastedImages()
-            if pasted.isEmpty {
-                failure = "Couldn’t paste the picture."
-            } else {
-                attach(pasted)
-            }
+        Task { pasted(await PastedPictures.fromClipboard()) }
+    }
+
+    private func pasted(_ pictures: [NetworkImage]) {
+        if pictures.isEmpty {
+            failure = "Couldn’t paste the picture."
+        } else {
+            attach(pictures)
         }
     }
 
     private func attach(_ added: [NetworkImage]) {
         let room = roomForImages
+        let full = NetworkMessages.pictureLimitText(network: networkPictures)
         guard room > 0, !added.isEmpty else {
-            if !added.isEmpty { failure = "A post can have two attachments." }
+            if !added.isEmpty { failure = full }
             return
         }
         images.append(contentsOf: added.prefix(room))
-        failure = added.count > room ? "A post can have two attachments." : nil
+        failure = added.count > room ? full : nil
     }
 
     /// Each picked picture, read as it is and made ready for the network away from the main thread.
@@ -278,32 +402,15 @@ struct NetworkComposer: View {
     static func images(from items: [PhotosPickerItem]) async -> [NetworkImage] {
         var found: [NetworkImage] = []
         for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self), let image = await prepare(data) else { continue }
-            found.append(image)
+            if let picture = await Self.image(from: item) { found.append(picture) }
         }
         return found
     }
 
-    /// The pictures on the clipboard, each read in its own format where it has one, so a moving GIF
-    /// keeps its frames. iOS asks before the first paste from another app, as for any paste.
-    private static func pastedImages() async -> [NetworkImage] {
-        let preferred = [UTType.gif, .png, .jpeg, .heic, .webP, .tiff].map(\.identifier)
-        var found: [NetworkImage] = []
-        for item in UIPasteboard.general.items.prefix(NetworkMessages.maxEmbeds) {
-            let data = preferred.lazy.compactMap { type -> Data? in
-                switch item[type] {
-                case let data as Data: data
-                case let image as UIImage: image.pngData()
-                default: nil
-                }
-            }.first ?? item.values.lazy.compactMap { ($0 as? UIImage)?.pngData() }.first
-            if let data, let image = await prepare(data) { found.append(image) }
-        }
-        return found
-    }
-
-    @concurrent private static func prepare(_ data: Data) async -> NetworkImage? {
-        NetworkImage(data: data)
+    /// One picked picture, made ready for the network away from the main thread. Nil if it can't be read.
+    static func image(from item: PhotosPickerItem) async -> NetworkImage? {
+        guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+        return await PastedPictures.prepare(data)
     }
 
     private func cancel() {
@@ -311,9 +418,12 @@ struct NetworkComposer: View {
         dismiss()
     }
 
+    /// A quote is kept as its link at the end of the text, which becomes the quote again when the draft
+    /// opens.
     private func saveDraft() {
         guard loaded, !posted else { return }
-        try? drafts.save(text)
+        let link = quote.flatMap { model.link(for: $0)?.absoluteString }
+        try? drafts.save(link.map { text.isEmpty ? $0 : text + " " + $0 } ?? text)
     }
 
     private func send() {
@@ -325,7 +435,7 @@ struct NetworkComposer: View {
             do {
                 // A picked @name leaves a space after it, which the post doesn't need.
                 try await model.post(to: host, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                                     link: link?.absoluteString, images: images)
+                                     link: link?.absoluteString, images: images, quote: quote)
                 posted = true
                 try? drafts.save("")
                 Platform.haptic(.done)
@@ -333,9 +443,58 @@ struct NetworkComposer: View {
             } catch {
                 Platform.haptic(.problem)
                 failure = error.localizedDescription
+                model.reportShown(error)
             }
             sending = false
         }
+    }
+}
+
+/// The first-post tip (NetworkFirstPostTip) in the Sent toast's look, with a lock where its check goes, so
+/// its text starts on the text column, under the draft's. Its × sits on the title's center line.
+private struct FirstPostTip: View {
+    let tip: NetworkFirstPostTip
+    let close: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: FatlineStyle.toastGlyphGap) {
+            Image(systemName: "lock")
+                .font(FatlineStyle.markGlyph)
+                .foregroundStyle(FatlineStyle.action)
+                .frame(width: FatlineStyle.toastGlyph, height: FatlineStyle.toastGlyph)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: FatlineStyle.castGap) {
+                Text(tip.title)
+                    .font(FatlineStyle.bodyStrong)
+                    .frame(minHeight: FatlineStyle.toastGlyph, alignment: .leading)
+                Text(tip.detail)
+                    .font(FatlineStyle.meta)
+                    .foregroundStyle(FatlineStyle.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // Clear of the ×'s target.
+            .padding(.trailing, FatlineStyle.buttonHitHeight - FatlineStyle.toastPadding)
+        }
+        .padding(FatlineStyle.toastPadding)
+        .background(FatlineStyle.quiet, in: .rect(cornerRadius: FatlineStyle.toastRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: FatlineStyle.toastRadius, style: .continuous).strokeBorder(FatlineStyle.line)
+        }
+        .overlay(alignment: .topTrailing) {
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(FatlineStyle.metaStrong)
+                    .foregroundStyle(FatlineStyle.secondary)
+                    .frame(width: FatlineStyle.buttonHitHeight, height: FatlineStyle.buttonHitHeight)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close")
+            .accessibilityIdentifier("first-post-tip-close")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("first-post-tip")
     }
 }
 
@@ -377,8 +536,10 @@ private struct ComposerLinkCard: View {
 }
 
 /// The × on an attachment: a small dark circle in a 44-point target at the corner.
-private struct RemoveAttachmentButton: View {
+struct RemoveAttachmentButton: View {
     let label: String
+    /// The target around the 24-point circle. The reply card's small pictures take a tighter one.
+    var target = FatlineStyle.buttonHitHeight
     let action: () -> Void
 
     var body: some View {
@@ -388,7 +549,7 @@ private struct RemoveAttachmentButton: View {
                 .foregroundStyle(FatlineStyle.paper)
                 .frame(width: FatlineStyle.removeButtonSize, height: FatlineStyle.removeButtonSize)
                 .background(FatlineStyle.ink.opacity(0.72), in: .circle)
-                .frame(width: FatlineStyle.buttonHitHeight, height: FatlineStyle.buttonHitHeight)
+                .frame(width: target, height: target)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)

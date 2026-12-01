@@ -6,19 +6,19 @@ import { MAX_CHARACTERS } from "./text.ts";
  * and the tests open.
  */
 
-export type NoteKind = "reply" | "mention" | "post" | "approved" | "request" | "report" | "test";
+export type NoteKind = "reply" | "mention" | "post" | "approved" | "request" | "joined" | "report" | "test";
 
 export interface Note {
   v: 1;
   kind: NoteKind;
-  /** Who the note is about: who replied, mentioned, posted, asked, or reported, or for `approved` and `test`, the person it's for. */
+  /** Who the note is about: who replied, mentioned, posted, asked, joined, or reported, or for `approved` and `test`, the person it's for. */
   fid: number;
   username: string;
   /** The post's text with mentions as @username, a report's note, or empty. Up to 280 characters. */
   text: string;
   /** How many pictures the post has. */
   pictures: number;
-  /** The new post or reply, or the reported post. Null for `approved`, `request`, and `test`. */
+  /** The new post or reply, or the reported post. Null for `approved`, `request`, `joined`, and `test`. */
   post: string | null;
   /** The top-level post it belongs to: the post itself, or the one a reply answers. */
   thread: string | null;
@@ -29,6 +29,16 @@ export interface Note {
   count?: number;
   /** For `post` only: up to three of their authors, most recent first, each once. */
   usernames?: string[];
+  /**
+   * The picture of who the note is about, as this network's own signed `/media/{id}/thumb?e=&s=` path,
+   * without the origin: the phone asks the network it saved, never a host a note names. Left out when
+   * they have no picture here, and for several posts in one note.
+   */
+  face?: string;
+  /** The post's first picture, as `/media/{id}/display?e=&s=`. Left out without one, and for several posts in one note. */
+  picture?: string;
+  /** For `reply` only: it replies to the device owner's story, not to a post (docs/NETWORK.md, Stories). */
+  story?: true;
 }
 
 /** A note's JSON is at most this many bytes, so `sealed` stays under 3 KB, inside Apple's 4 KB. */
@@ -45,17 +55,32 @@ const encoder = new TextEncoder();
  * post's JSON a few times its stored size.
  */
 export function noteBytes(note: Note): Uint8Array {
-  let pieces = Array.from(segmenter.segment(note.text), (piece) => piece.segment);
-  let cut = pieces.length > MAX_CHARACTERS;
-  if (cut) pieces = pieces.slice(0, MAX_CHARACTERS - 1);
-  const json = () => encoder.encode(JSON.stringify({ ...note, text: pieces.join("") + (cut ? "…" : "") }));
-  let bytes = json();
-  while (bytes.length > MAX_NOTE_BYTES && pieces.length > 0) {
-    pieces = pieces.slice(0, -1);
-    cut = true;
-    bytes = json();
+  if (note.text.length <= MAX_CHARACTERS) {
+    const direct = encoder.encode(JSON.stringify({ ...note, text: note.text }));
+    if (direct.length <= MAX_NOTE_BYTES || note.text.length === 0) return direct;
   }
-  return bytes;
+  let pieces = Array.from(segmenter.segment(note.text), (piece) => piece.segment);
+  const cut = pieces.length > MAX_CHARACTERS;
+  if (cut) pieces = pieces.slice(0, MAX_CHARACTERS - 1);
+  const encode = (count: number, ellipsize: boolean) =>
+    encoder.encode(JSON.stringify({ ...note, text: pieces.slice(0, count).join("") + (ellipsize ? "…" : "") }));
+  const full = encode(pieces.length, cut);
+  if (full.length <= MAX_NOTE_BYTES || pieces.length === 0) return full;
+
+  let low = 0;
+  let high = pieces.length - 1;
+  let best = encode(0, true);
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const candidate = encode(mid, true);
+    if (candidate.length <= MAX_NOTE_BYTES) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 /** `bytes` sealed with AES-256-GCM under a device's 32-byte key: base64url(12-byte nonce ‖ ciphertext ‖ 16-byte tag). */

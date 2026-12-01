@@ -6,13 +6,14 @@ import { fromHex } from "../src/protocol/protobuf.ts";
 import { collapseFor, hourOf, MAX_NOTE_BYTES, noteBytes, open, seal } from "../src/protocol/push.ts";
 import type { Note } from "../src/protocol/push.ts";
 import { MIGRATIONS } from "../src/server/migrations.ts";
+import { DIGEST_CAP, withinCap } from "../src/server/pushcap.ts";
 import { PUSH_SQL } from "../src/server/pushsql.ts";
-import { lastSlot, nextSlot } from "../src/server/slots.ts";
+import { dayIn, lastSlot, nextSlot } from "../src/server/slots.ts";
 
 /**
  * Notification notes on their own: sealing against the shared test vectors, how big a note can get,
  * the collapse value, the statements that pick who hears a new post and who's due a twice-a-day
- * summary, on the real migrations in SQLite, and when summaries go.
+ * summary, on the real migrations in SQLite, when summaries go, and the cap on notes about new posts.
  */
 
 interface Vector {
@@ -258,6 +259,64 @@ describe("who hears a new post", () => {
     run("UPDATE network_keys SET revoked = 1 WHERE fid = 5");
     assert.deepEqual([...post(100, 2, [1]).keys()], []);
     assert.deepEqual([...post(100, 3).keys()].sort(), [1, 2]);
+  });
+});
+
+describe("the cap on notes about new posts", () => {
+  let db: DatabaseSync;
+  const run = (sql: string, ...values: (string | number)[]) => db.prepare(sql).run(...values);
+  /** The devices of `pairs`, [network key, day], still inside their cap, each counted once more. */
+  const counted = (...pairs: [string, number][]) =>
+    (db.prepare(PUSH_SQL.capped).all(JSON.stringify(pairs), DIGEST_CAP) as { network_key: string }[]).map((row) => row.network_key).sort();
+
+  /** Devices k1 and k2 set to twice a day, k3 to all posts, and k4 to replies and mentions. */
+  beforeEach(() => {
+    db = new DatabaseSync(":memory:");
+    for (const sql of MIGRATIONS.flat()) db.exec(sql);
+    for (const [fid, level] of [[1, "digest"], [2, "digest"], [3, "all"], [4, "replies"]] as const) {
+      run("INSERT INTO push_targets (network_key, fid, relay, handle, key, added, level) VALUES (?, ?, 'r', ?, 'x', 1, ?)", `k${fid}`, fid, `h${fid}`, level);
+    }
+  });
+
+  test("two a day for a device set to twice a day, and the third is refused", () => {
+    assert.equal(DIGEST_CAP, 2);
+    assert.deepEqual(counted(["k1", 100]), ["k1"]);
+    assert.deepEqual(counted(["k1", 100], ["k2", 100]), ["k1", "k2"]);
+    assert.deepEqual(counted(["k1", 100], ["k2", 100]), ["k2"], "k1 has had its two");
+    assert.deepEqual(counted(["k1", 100], ["k2", 100]), []);
+    assert.deepEqual({ ...db.prepare("SELECT cap_day, cap_count FROM push_targets WHERE network_key = 'k1'").get() }, { cap_day: 100, cap_count: 2 }, "a refusal counts nothing");
+  });
+
+  test("a new day on the device's clock starts again", () => {
+    for (let sent = 0; sent < 3; sent++) counted(["k1", 100]);
+    assert.deepEqual(counted(["k1", 101]), ["k1"]);
+    assert.deepEqual(counted(["k1", 101]), ["k1"]);
+    assert.deepEqual(counted(["k1", 101]), []);
+  });
+
+  test("only devices set to twice a day are counted", () => {
+    assert.deepEqual(counted(["k3", 100], ["k4", 100], ["nobody", 100]), []);
+    assert.deepEqual(db.prepare("SELECT cap_count FROM push_targets WHERE network_key IN ('k3', 'k4')").all().map((row) => row.cap_count), [0, 0]);
+  });
+
+  test("a note about new posts goes to all posts always, to twice a day inside its cap, and to no other level", () => {
+    const to = (key: string, level: string, kind: Note["kind"]) => ({ target: { network_key: key, level }, note: { kind } });
+    const outgoing = [
+      to("k1", "digest", "post"), to("k2", "digest", "post"), to("k3", "all", "post"), to("k4", "replies", "post"), to("k5", "off", "post"),
+      to("k2", "digest", "reply"), to("k4", "replies", "mention"), to("k5", "off", "report"), to("k5", "off", "request"), to("k4", "replies", "approved"),
+    ];
+    const going = withinCap(outgoing, new Set(["k1"])).map(({ target, note }) => `${target.network_key} ${note.kind}`);
+    assert.deepEqual(going, ["k1 post", "k3 post", "k2 reply", "k4 mention", "k5 report", "k5 request", "k4 approved"]);
+  });
+
+  test("a device's day turns at its own midnight", () => {
+    const at = (iso: string) => Date.parse(iso) / 1000;
+    assert.equal(dayIn("UTC", at("2026-11-20T23:59:59Z")), dayIn("UTC", at("2026-11-20T00:00:00Z")));
+    assert.equal(dayIn("UTC", at("2026-11-21T00:00:00Z")), dayIn("UTC", at("2026-11-20T00:00:00Z")) + 1);
+    // 9 p.m. in New York and 9 a.m. the next morning there are one UTC day, and two of New York's.
+    assert.equal(dayIn("America/New_York", at("2026-11-21T02:00:00Z")) + 1, dayIn("America/New_York", at("2026-11-21T14:00:00Z")));
+    assert.equal(dayIn("Asia/Kolkata", at("2026-11-20T18:30:00Z")), dayIn("UTC", at("2026-11-21T00:00:00Z")), "midnight in Kolkata");
+    assert.equal(dayIn("Mars/Olympus", at("2026-11-20T12:00:00Z")), dayIn("UTC", at("2026-11-20T12:00:00Z")), "an unknown zone counts in UTC");
   });
 });
 

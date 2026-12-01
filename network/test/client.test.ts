@@ -2,14 +2,11 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Message } from "@farcaster/core";
 import { NetworkClient, NetworkError } from "../client/client.ts";
-import { approveDevice, Ed25519Key } from "../client/keys.ts";
+import { Ed25519Key } from "../client/keys.ts";
 import type { JoinRequest, SessionRequest } from "../src/protocol/api.ts";
-import { custodyAgreed, custodyFromFirst, custodyOf, fidOf, PUBLIC_RPCS, rpcList } from "../src/protocol/chain.ts";
-import { usernameOf } from "../src/protocol/fnames.ts";
 import { fromHex } from "../src/protocol/protobuf.ts";
-import { deviceApprover, networkApprovalIsValid, sessionSignatureIsValid } from "../src/protocol/verify.ts";
+import { networkApprovalIsValid, sessionSignatureIsValid } from "../src/protocol/verify.ts";
 
-const PHRASE = "test test test test test test test test test test test junk";
 const HOST = "friends.example.com";
 
 interface Sent {
@@ -34,39 +31,34 @@ function fakeServer(answer: (sent: Sent) => Response) {
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
-async function newClient(answer: (sent: Sent) => Response) {
+function newClient(answer: (sent: Sent) => Response) {
   const server = fakeServer(answer);
-  const identity = await approveDevice(PHRASE, 3, Ed25519Key.random());
+  const identity = { fid: 3, custody: "", device: Ed25519Key.random(), approval: { issuedAt: 0, signature: "" } };
   return { client: NetworkClient.forNetwork(identity, HOST, { fetch: server.fetch }), sent: server.sent };
 }
 
 describe("joining and signing in", () => {
   test("a join request carries approvals a server can check", async () => {
-    const { client, sent } = await newClient(() => json({ status: "pending" }));
-    assert.equal(await client.join({ invite: "ABC" }), "pending");
+    const { client, sent } = await newClient(() => json({ status: "approved" }));
+    assert.equal(await client.join({ invite: "ABC" }), "approved");
     const request = sent[0]!;
     assert.equal(request.url, `https://${HOST}/api/v1/join`);
     assert.equal(request.method, "POST");
     assert.equal(request.headers.authorization, undefined);
     const body = request.body as JoinRequest;
-    assert.deepEqual(Object.keys(body).sort(), ["deviceApproval", "deviceKey", "fid", "invite", "networkApproval", "networkKey"]);
+    assert.deepEqual(Object.keys(body).sort(), ["deviceKey", "fid", "invite", "networkApproval", "networkKey"], "no custody approval: the network took the device itself");
     const deviceKey = fromHex(body.deviceKey)!;
-    assert.equal(deviceApprover(body.fid, deviceKey, body.deviceApproval), "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266");
     assert.ok(networkApprovalIsValid(HOST, body.fid, deviceKey, fromHex(body.networkKey)!, body.networkApproval));
   });
 
-  test("signing in keeps the token, and waiting or refusal come back as a status", async () => {
-    let status = 202;
-    const { client, sent } = await newClient(() =>
-      status === 200 ? json({ token: "t0ken", expires: 1 }) : json({ status: status === 202 ? "pending" : "refused" }, status),
-    );
-    assert.equal(await client.signIn(), "pending");
-    status = 403;
+  test("signing in keeps the token, and refusal comes back as a status", async () => {
+    let status = 403;
+    const { client, sent } = await newClient(() => (status === 200 ? json({ token: "t0ken", expires: 1 }) : json({ status: "refused" }, status)));
     assert.equal(await client.signIn(), "refused");
     status = 200;
     assert.equal(await client.signIn(), "approved");
     assert.equal(client.membership.token, "t0ken");
-    const body = sent[2]!.body as SessionRequest;
+    const body = sent[1]!.body as SessionRequest;
     assert.ok(sessionSignatureIsValid(HOST, 3, fromHex(body.networkKey)!, body.issued, body.nonce, body.signature));
   });
 });
@@ -139,78 +131,5 @@ describe("as a member", () => {
     const { client, sent } = await newClient(() => json({}));
     await assert.rejects(client.feed(), /Not signed in/);
     assert.equal(sent.length, 0);
-  });
-});
-
-describe("Optimism", () => {
-  const rpc = (result: string) =>
-    (async () => json({ jsonrpc: "2.0", id: 1, result })) as unknown as typeof fetch;
-
-  test("reads the custody address and FID from the ID registry's answer", async () => {
-    assert.equal(await custodyOf(3, "https://rpc", rpc("0x" + "0".repeat(24) + "6B0BDA3F2FFED5EFC83FA8C024ACFF1DD45793F1")), "0x6b0bda3f2ffed5efc83fa8c024acff1dd45793f1");
-    assert.equal(await custodyOf(9, "https://rpc", rpc("0x" + "0".repeat(64))), null);
-    assert.equal(await fidOf("0x6b0bda3f2ffed5efc83fa8c024acff1dd45793f1", "https://rpc", rpc("0x" + "0".repeat(63) + "3")), 3);
-    await assert.rejects(custodyOf(3, "https://rpc", (async () => json({ jsonrpc: "2.0", id: 1, error: { message: "rate limited" } })) as unknown as typeof fetch), /rate limited/);
-  });
-
-  test("asks the next RPC when one turns the request away", async () => {
-    const asked: string[] = [];
-    const answer = "0x" + "0".repeat(24) + "6b0bda3f2ffed5efc83fa8c024acff1dd45793f1";
-    const send = (async (url: string) => {
-      asked.push(url);
-      return url === "https://b" ? json({ jsonrpc: "2.0", id: 1, result: answer }) : json({ error: "busy" }, 429);
-    }) as unknown as typeof fetch;
-    assert.equal(await custodyFromFirst(3, rpcList("https://a, https://b"), send), "0x6b0bda3f2ffed5efc83fa8c024acff1dd45793f1");
-    assert.deepEqual(asked, ["https://a", "https://b"]);
-    await assert.rejects(custodyFromFirst(3, ["https://a"], send), /429/);
-    assert.deepEqual(rpcList(undefined), PUBLIC_RPCS);
-    assert.deepEqual(rpcList(" "), PUBLIC_RPCS);
-  });
-
-  test("takes an owner only when two RPCs agree", async () => {
-    const word = (address: string) => "0x" + "0".repeat(24) + address;
-    const owner = "6b0bda3f2ffed5efc83fa8c024acff1dd45793f1";
-    const liar = "1111111111111111111111111111111111111111";
-    const answers = (byRPC: Record<string, string | null>) => {
-      const asked: string[] = [];
-      const send = (async (url: string) => {
-        asked.push(url);
-        const result = byRPC[url];
-        return result === null || result === undefined ? json({ error: "busy" }, 429) : json({ jsonrpc: "2.0", id: 1, result: word(result) });
-      }) as unknown as typeof fetch;
-      return { asked, send };
-    };
-    const rpcs = ["https://a", "https://b", "https://c", "https://d"];
-
-    // Two agree: the rest aren't asked.
-    let run = answers({ "https://a": owner, "https://b": owner });
-    assert.equal(await custodyAgreed(3, rpcs, run.send), `0x${owner}`);
-    assert.deepEqual(run.asked.sort(), ["https://a", "https://b"]);
-
-    // One lies: the next breaks the tie.
-    run = answers({ "https://a": liar, "https://b": owner, "https://c": owner });
-    assert.equal(await custodyAgreed(3, rpcs, run.send), `0x${owner}`);
-    assert.deepEqual(run.asked, ["https://a", "https://b", "https://c"]);
-
-    // One answers and the rest are busy: not enough.
-    run = answers({ "https://a": liar });
-    await assert.rejects(custodyAgreed(3, rpcs, run.send), /429/);
-
-    // One against one, and the rest busy: no owner.
-    run = answers({ "https://a": liar, "https://b": owner });
-    await assert.rejects(custodyAgreed(3, rpcs, run.send), /disagree/);
-
-    // A single listed RPC is trusted alone.
-    run = answers({ "https://a": liar });
-    assert.equal(await custodyAgreed(3, ["https://a"], run.send), `0x${liar}`);
-  });
-
-  test("the live ID registry and fname server know FID 3", { skip: !process.env.CHECK_OPTIMISM && "Set CHECK_OPTIMISM=1 to call Optimism and the fname server" }, async () => {
-    assert.equal(await custodyOf(3), "0x6b0bda3f2ffed5efc83fa8c024acff1dd45793f1");
-    assert.equal(await custodyAgreed(3, PUBLIC_RPCS), "0x6b0bda3f2ffed5efc83fa8c024acff1dd45793f1");
-    assert.equal(await fidOf("0x6b0bda3f2ffed5efc83fa8c024acff1dd45793f1"), 3);
-    assert.equal(await custodyOf(999_999_999), null);
-    assert.equal(await usernameOf(3), "dwr");
-    assert.equal(await usernameOf(999_999_999), null);
   });
 });

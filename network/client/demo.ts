@@ -1,12 +1,11 @@
-// Runs a local Fatline network with made-up Farcaster accounts and walks through what it does.
+// Runs a local Fatline network with made-up accounts, opened with invites, and walks through what it does.
 // `npm run demo` keeps it running afterward so you can try more. `npm run demo -- --exit` stops at the end.
 import { mkdirSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { MessageType, signMessage } from "../src/protocol/messages.ts";
 import { Protobuf } from "../src/protocol/protobuf.ts";
-import type { NetworkClient } from "./client.ts";
+import { NetworkClient } from "./client.ts";
 import { keyFileFor, remember, writeKeyFile } from "./keyfile.ts";
-import { approveDevice, Ed25519Key } from "./keys.ts";
 import { newPerson, startNetwork } from "./local.ts";
 import { describePost, describeThread, expect, failure, ok, refusal, section, show } from "./narrate.ts";
 import type { Person, TestNetwork } from "./local.ts";
@@ -14,18 +13,13 @@ import type { Person, TestNetwork } from "./local.ts";
 const KEYS = fileURLToPath(new URL("../.demo/", import.meta.url));
 const CODE = "DEMO-2026";
 const exitAtEnd = process.argv.includes("--exit");
-/** Also prints what Fatline Dev needs to join as a made-up account. */
-const forApp = process.argv.includes("--app");
 
-const alice = newPerson(1001, "alice");
-const bob = newPerson(1002, "bob");
-const carol = newPerson(1003, "carol");
-const dave = newPerson(1004, "dave");
-const erin = newPerson(1005, null);
-const frank = newPerson(1006, "frank");
-// Only for Fatline Dev: someone who asks without a code and waits for the admin.
-const gina = newPerson(1007, "gina");
-const people = [alice, bob, carol, dave, erin, frank, gina];
+const alice = newPerson("alice");
+const bob = newPerson("bob");
+const carol = newPerson("carol");
+const dave = newPerson("dave");
+const erin = newPerson("erin");
+const people = [alice, bob, carol, dave, erin];
 
 let network: TestNetwork | undefined;
 const devices = new Map<number, NetworkClient>();
@@ -35,45 +29,31 @@ const name = (fid: number) => {
   return person?.username ? `@${person.username}` : `!${fid}`;
 };
 
+/** Opens `person`'s account with `invite`, or the admin code, on a new device, and signs it in. */
 async function join(person: Person, invite?: string) {
-  network!.farcaster.add(person);
-  const client = await network!.device(person);
+  const client = await network!.open(person, invite);
   devices.set(person.fid, client);
-  return client.join({ invite });
+  return client.signIn();
 }
 
 async function tour() {
   section("Joining");
-  expect((await join(alice)) === "approved" && (await as(alice).signIn()) === "approved", "alice gets in");
+  expect((await join(alice)) === "approved", "alice gets in");
   await as(alice).updateSettings({ name: "Cabin" });
-  ok(`${name(alice.fid)} runs this network, so ${name(alice.fid)} is let in at once and names it "Cabin".`);
+  ok(`${name(alice.fid)} opens the first account with the admin code, so ${name(alice.fid)} runs this network, and names it "Cabin".`);
 
   await as(alice).createInvite({ code: CODE, uses: null });
   ok(`${name(alice.fid)} makes the invite code ${CODE}@${network!.host}.`);
 
-  expect((await join(bob, CODE)) === "approved" && (await as(bob).signIn()) === "approved", "bob gets in with the code");
-  ok(`${name(bob.fid)} joins with the code and is in.`);
-
-  expect((await join(erin, CODE)) === "approved" && (await as(erin).signIn()) === "approved", "erin gets in with the code");
-  expect((await as(erin).network()).you.username === "!1005", "erin shows as !1005");
-  ok("!1005 joins with the code too. That account has no Farcaster username, so it shows by its FID.");
-
-  expect((await join(carol)) === "pending" && (await as(carol).signIn()) === "pending", "carol waits");
-  ok(`${name(carol.fid)} asks without a code and waits for the admin.`);
-  await as(alice).approve(carol.fid);
-  expect((await as(carol).signIn()) === "approved", "carol is approved");
-  ok(`${name(alice.fid)} approves the request, and ${name(carol.fid)} is in.`);
-
-  expect((await join(dave)) === "pending", "dave waits");
-  await as(alice).refuse(dave.fid);
-  expect((await as(dave).signIn()) === "refused" && (await (await network!.device(dave)).join()) === "refused", "dave stays refused");
-  ok(`${name(dave.fid)} asks too. ${name(alice.fid)} refuses, and asking again stays refused.`);
+  for (const person of [bob, carol, erin]) expect((await join(person, CODE)) === "approved", `${person.username} gets in with the code`);
+  ok(`${name(bob.fid)}, ${name(carol.fid)} and ${name(erin.fid)} open accounts with the code, each with a username of their own, and are in.`);
+  ok(`${name(dave.fid)} has no code, so there's no way in: nobody asks and waits.`);
 
   section("Posting");
   const handles = new Map((await as(bob).members()).map((member) => [member.username, member.fid]));
   const dinner = await as(bob).post({ text: "Dinner at 7? @carol", handles });
   ok(`${name(bob.fid)} posts "Dinner at 7? @carol".`);
-  const reply = await as(carol).reply({ fid: bob.fid, hash: dinner }, { text: "In! Bringing bread" });
+  await as(carol).reply({ fid: bob.fid, hash: dinner }, { text: "In! Bringing bread" });
   ok(`${name(carol.fid)} replies "In! Bringing bread".`);
   await as(alice).post({ text: "Bring wine", embeds: [{ post: { fid: bob.fid, hash: dinner } }, { url: "https://example.com/menu" }] });
   ok(`${name(alice.fid)} quotes it, with a link to a menu.`);
@@ -106,9 +86,8 @@ async function tour() {
     return cast.data;
   };
   ok(`281 characters: "${await refusal(as(bob).submit(await signMessage(MessageType.castAdd, body("a".repeat(281)), bob.fid, key)))}"`);
-  ok(`A reply to a reply: "${await refusal(as(alice).reply({ fid: carol.fid, hash: reply }, { text: "Nested" }))}"`);
   ok(`A post signed as someone else: "${await refusal(as(bob).submit(await signMessage(MessageType.castAdd, body("I'm carol"), carol.fid, key)))}"`);
-  ok(`A mention of someone outside the network: "${await refusal(as(bob).post({ text: "Hi @dave", handles: new Map([["dave", dave.fid]]) }))}"`);
+  ok(`A mention of someone outside the network: "${await refusal(as(bob).post({ text: "Hi @dave", handles: new Map([["dave", 999]]) }))}"`);
 
   section("Deleting");
   const typo = await as(erin).post({ text: "Tpyo, deleting this" });
@@ -117,14 +96,14 @@ async function tour() {
   const gone = await as(bob).thread(typo);
   expect(gone.post.deleted && gone.replies.length === 1, "placeholder with its reply");
   expect(!(await as(bob).feed()).posts.some((post) => post.hash === typo), "out of the feed");
-  ok("!1005 deletes a post that has a reply. It leaves the feed, and the reply stays under a placeholder:");
+  ok(`${name(erin.fid)} deletes a post that has a reply. It leaves the feed, and the reply stays under a placeholder:`);
   describeThread(gone.post, gone.replies, name).forEach(show);
 
   section("Muting and reporting");
   const hello = await as(erin).post({ text: "Hi all, new here" });
   await as(alice).mute(erin.fid);
   expect(!(await as(alice).feed()).posts.some((post) => post.fid === erin.fid), "muted");
-  ok(`${name(alice.fid)} mutes !1005, whose posts leave ${name(alice.fid)}'s feed. Everyone else still sees them.`);
+  ok(`${name(alice.fid)} mutes ${name(erin.fid)}, whose posts leave ${name(alice.fid)}'s feed. Everyone else still sees them.`);
   await as(alice).unmute(erin.fid);
   await as(bob).report(hello, "Testing reports");
   const [report] = await as(alice).reports();
@@ -136,13 +115,13 @@ async function tour() {
   const after = await as(bob).thread(dinner);
   expect(after.replies.length === 0, "carol's reply is gone");
   expect((await as(carol).signIn()) === "refused", "carol is out");
-  expect((await (await network!.device(carol)).join()) === "refused", "carol is blocked");
-  ok(`${name(alice.fid)} removes ${name(carol.fid)}. The reply and the like from ${name(carol.fid)} are gone, signing in is refused, and asking again is blocked.`);
+  await refusal(NetworkClient.forNetwork(as(carol).identity, network!.host).join());
+  ok(`${name(alice.fid)} removes ${name(carol.fid)}. The reply and the like from ${name(carol.fid)} are gone, signing in is refused, and that device can't open another account until ${name(alice.fid)} unblocks them.`);
 
   section("Leaving");
   await as(erin).leave();
   expect(!(await as(bob).feed()).posts.some((post) => post.fid === erin.fid), "erin's posts are gone");
-  ok("!1005 leaves. Their posts go too, and they can ask to join again.");
+  ok(`${name(erin.fid)} leaves. Their posts go too, and an invite lets them in again.`);
 
   section("Deleting after 30 days");
   await as(alice).updateSettings({ retention: "30 days" });
@@ -164,14 +143,10 @@ async function tour() {
 async function writeKeys() {
   rmSync(KEYS, { recursive: true, force: true });
   mkdirSync(KEYS, { recursive: true });
-  for (const person of [alice, bob, carol, dave, erin]) {
+  for (const person of [alice, bob, carol, erin]) {
     const client = as(person);
-    writeKeyFile(`${KEYS}${person.username ?? "erin"}.json`, remember(keyFileFor(client.identity), client));
+    writeKeyFile(`${KEYS}${person.username}.json`, remember(keyFileFor(client.identity), client));
   }
-  network!.farcaster.add(frank);
-  network!.farcaster.add(gina);
-  const identity = await approveDevice(frank.phrase, frank.fid, Ed25519Key.random());
-  writeKeyFile(`${KEYS}frank.json`, keyFileFor(identity));
 }
 
 async function stop() {
@@ -181,8 +156,8 @@ async function stop() {
 
 async function main() {
   console.log("Fatline network demo");
-  console.log("Starting a local network with made-up Farcaster accounts. Nothing touches Farcaster or Optimism.");
-  network = await startNetwork(alice, { port: 8787 });
+  console.log("Starting a local network with made-up accounts. Nothing leaves this computer.");
+  network = await startNetwork({ port: 8787 });
   console.log(`It's at http://${network.host}.`);
 
   try {
@@ -208,7 +183,7 @@ In another terminal, in the network folder:
 
   ${run(`feed ${host}`, "bob")}
   ${run(`post ${host} "Hello from bob"`, "bob")}
-  ${run(`join ${CODE}@${host}`, "frank")}       (frank hasn't joined yet)
+  ${run(`open ${CODE}@${host} frank`, "frank")}   (frank hasn't joined yet)
   ${run(`session ${host}`, "frank")}
   ${run(`members ${host}`, "alice")}
   ${run(`session ${host}`, "carol")}            (carol was removed)
@@ -216,23 +191,6 @@ In another terminal, in the network folder:
   npm run client -- help                        (everything else)
 
 Press Ctrl-C to stop. The network and the .demo key files are deleted when it stops.`);
-  if (forApp) {
-    console.log(`
-To join from Fatline Dev, open it with the stand-in for Optimism:
-
-  open -n "../apple/DerivedData.noindex/Dev/Build/Products/Debug/Fatline Dev.app" --env FATLINE_OPTIMISM_URL=http://127.0.0.1:${network.farcaster.port}/rpc
-
-Then choose Add Network… from the File menu, enter ${CODE}@${host}, and use frank's made-up phrase:
-
-  ${frank.phrase}
-
-To see the waiting screen instead, enter just ${host} and use gina's. Approve her in the admin pages,
-which ${run(`admin-link ${host}`, "alice")} opens, then choose Check Again in the app:
-
-  ${gina.phrase}
-
-Debug > Forget Networks on This Mac starts over.`);
-  }
 
   // Wrangler may exit on Ctrl-C before this handler runs, so the key files also go on exit.
   process.once("exit", () => {

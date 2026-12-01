@@ -20,3 +20,5 @@ node_modules/
 .wrangler/
 # Agent worktrees and Xcode build output
 .claude/worktrees/
+# The web app, built before each deploy and test
+network/web/dist/

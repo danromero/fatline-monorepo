@@ -2,7 +2,7 @@ import Foundation
 
 /// Keeps each network you're in told where this device hears from it: a handle at the relay per
 /// network, the network's `PUT /me/push`, and cleanup when you turn one off, leave, or forget it.
-/// Shared so the Mac can follow iPhone (design/push-notifications-plan.md, Phase 3). The app gives it
+/// Shared so the Mac can follow iPhone. The app gives it
 /// the device token at each launch; the Keychain store and the network calls are passed in, so it can
 /// run against stand-ins. The app runs one call at a time, so two never save over each other.
 @MainActor

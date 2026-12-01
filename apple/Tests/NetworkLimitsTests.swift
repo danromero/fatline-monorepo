@@ -69,6 +69,71 @@ final class NetworkLimitsTests: XCTestCase {
         XCTAssertEqual(kept.count, 100)
     }
 
+    func testAPostCanHaveTenPicturesAndTwoLinksBesides() throws {
+        let link = #"{"type":"link","url":"https://example.com"}"#
+        let picture = #"{"type":"image","url":"https://pine.example/m/Ab9","width":4,"height":3,"src":"https://pine.example/media/Ab9/display","full":"https://pine.example/media/Ab9/original"}"#
+        XCTAssertTrue(try post(embeds: Array(repeating: picture, count: 10) + [link, link]).fitsLimits)
+        XCTAssertFalse(try post(embeds: Array(repeating: picture, count: 11)).fitsLimits)
+        XCTAssertFalse(try post(embeds: [picture, link, link, link]).fitsLimits)
+    }
+
+    func testANetworkThatDoesntSayItsPictureLimitTakesTwoAttachmentsInAll() {
+        XCTAssertEqual(NetworkMessages.pictureLimit(network: nil, link: false), 2)
+        XCTAssertEqual(NetworkMessages.pictureLimit(network: nil, link: true), 1)
+        XCTAssertTrue(NetworkMessages.hasRoomForLink(pictures: 1, network: nil))
+        XCTAssertFalse(NetworkMessages.hasRoomForLink(pictures: 2, network: nil))
+        XCTAssertEqual(NetworkMessages.pictureLimitText(network: nil), "A post can have two attachments.")
+
+        XCTAssertEqual(NetworkMessages.pictureLimit(network: 10, link: true), 10, "links have their own room")
+        XCTAssertTrue(NetworkMessages.hasRoomForLink(pictures: 10, network: 10))
+        XCTAssertEqual(NetworkMessages.pictureLimit(network: 40, link: false), 10, "never more than the app shows")
+        XCTAssertEqual(NetworkMessages.pictureLimitText(network: 10), "A post can have 10 pictures.")
+    }
+
+    func testTheNetworkSaysHowManyPicturesAPostCanHave() throws {
+        let you = #"{"fid":3,"username":"dwr","displayName":"Dan","bio":"","role":"member","joined":1,"muted":false}"#
+        let newer = #"{"name":"Pine","icon":null,"retention":"30 days","maxPictures":10,"you":\#(you)}"#
+        XCTAssertEqual(try JSONDecoder().decode(NetworkInfo.self, from: Data(newer.utf8)).maxPictures, 10)
+        let older = #"{"name":"Pine","icon":null,"retention":"30 days","you":\#(you)}"#
+        XCTAssertNil(try JSONDecoder().decode(NetworkInfo.self, from: Data(older.utf8)).maxPictures)
+    }
+
+    /// What a screenshot may show: a server from before November 25, 2026 says nothing, which allows
+    /// everything, and a rule this app doesn't know yet leaves out the most.
+    func testTheNetworkSaysWhatAScreenshotMayShow() throws {
+        let you = #"{"fid":3,"username":"dwr","displayName":"Dan","bio":"","role":"member","joined":1,"muted":false}"#
+        let names = #"{"name":"Pine","icon":null,"retention":"30 days","screenshots":"names","you":\#(you)}"#
+        let said = try JSONDecoder().decode(NetworkInfo.self, from: Data(names.utf8)).screenshots
+        XCTAssertEqual(ScreenshotRule(said: said), .names)
+        let older = #"{"name":"Pine","icon":null,"retention":"30 days","you":\#(you)}"#
+        XCTAssertEqual(ScreenshotRule(said: try JSONDecoder().decode(NetworkInfo.self, from: Data(older.utf8)).screenshots), .allowed)
+        XCTAssertEqual(ScreenshotRule(said: "posts"), .posts)
+        XCTAssertEqual(ScreenshotRule(said: "blur"), .posts)
+    }
+
+    /// A member is held to the network's rule once let in. Its admins aren't, so they can screenshot a
+    /// bug, and nor is someone still waiting.
+    func testAdminsScreenshotEverything() {
+        var membership = NetworkMembership(host: "pine.example", fid: 3, key: Data(), issued: 0, approval: "", status: .approved)
+        membership.screenshots = .posts
+        XCTAssertEqual(membership.screenshotRule, .posts)
+        membership.isAdmin = true
+        XCTAssertEqual(membership.screenshotRule, .allowed)
+        membership.isAdmin = false
+        membership.status = .pending
+        XCTAssertEqual(membership.screenshotRule, .allowed)
+    }
+
+    /// Enough for each picture to fill its box in the swiping row at 3x, and no more.
+    @MainActor func testARowKeepsEachPictureAtTheRowsSize() {
+        XCTAssertEqual(CastImages.rowPicturePixels(ratio: 4.0 / 3), 1024)
+        XCTAssertEqual(CastImages.rowPicturePixels(ratio: 3.0 / 4), 768)
+        XCTAssertEqual(CastImages.rowPicturePixels(ratio: 9.0 / 16), 1024)
+        XCTAssertEqual(CastImages.rowPicturePixels(ratio: 3.0 / 2), 1280)
+        XCTAssertEqual(CastImages.rowPicturePixels(ratio: 16.0 / 9), CastImages.feedPicturePixels)
+        XCTAssertEqual(CastImages.rowPicturePixels(ratio: nil), CastImages.feedPicturePixels)
+    }
+
     func testMembersPastWhatANetworkCanSendAreDropped() throws {
         func member(bio: String) throws -> NetworkMember {
             let json = #"{"fid":3,"username":"dwr","displayName":"Dan","bio":"\#(bio)","role":"member","joined":1,"muted":false}"#

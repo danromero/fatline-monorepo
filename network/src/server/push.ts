@@ -7,8 +7,11 @@ import { checkDaily, countDaily } from "./daily.ts";
 import type { Context, Env, Viewer } from "./env.ts";
 import { badRequest, booleanField, choiceField, field, json, noContent, problem, readJSON } from "./http.ts";
 import { displayUsername } from "./identity.ts";
+import { mediaLinks } from "./media.ts";
+import type { MediaLinks } from "./media.ts";
+import { DIGEST_CAP, withinCap } from "./pushcap.ts";
 import { PUSH_SQL } from "./pushsql.ts";
-import { knownZone, lastSlot } from "./slots.ts";
+import { dayIn, knownZone, lastSlot } from "./slots.ts";
 import { usernames as allUsernames } from "./store.ts";
 
 /**
@@ -22,6 +25,8 @@ export const DEFAULT_RELAY = "https://push.fatline.tech";
 const NOTES_PER_CALL = 40;
 /** Calls to relays for one event, well inside the 50 requests a Worker on the free plan may make. */
 const CALLS_PER_EVENT = 20;
+/** Relay chunks in flight at once. */
+const RELAY_CONCURRENCY = 6;
 const RELAY_TIMEOUT_MS = 10_000;
 /** 16 random bytes from the relay, as base64url. The relay refuses a whole call with one malformed handle in it. */
 const HANDLE = /^[A-Za-z0-9_-]{22}$/;
@@ -90,7 +95,9 @@ function zoneField(value: unknown): string | undefined {
 
 /**
  * Keeps `push` as where `networkKey` hears from this network, while that key is live. A handle is one
- * device's, so another key that had it lets it go. Without `choices`, as when joining, a new device
+ * device's, so another of the same account's keys that had it lets it go. Another account's keeps it:
+ * otherwise a member who learned a device's handle could take it, and that device would stop hearing.
+ * Without `choices`, as when joining, a new device
  * hears new posts twice a day and one that chose already keeps its choices. A new device's first
  * summary is at the first slot after it was added.
  */
@@ -98,7 +105,7 @@ export function targetStatements(context: Context, fid: number, networkKey: stri
   const db = context.db;
   const chosen = choices ? ", level = excluded.level, requests = excluded.requests, reports = excluded.reports" : "";
   return [
-    db.prepare("DELETE FROM push_targets WHERE handle = ?1 AND relay = ?2 AND network_key != ?3").bind(push.handle, push.relay, networkKey),
+    db.prepare("DELETE FROM push_targets WHERE handle = ?1 AND relay = ?2 AND network_key != ?3 AND fid = ?4").bind(push.handle, push.relay, networkKey, fid),
     db.prepare(`INSERT INTO push_targets (network_key, fid, relay, handle, key, level, requests, reports, added, tz, digest_slot)
         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, 'UTC'), ?9
         WHERE EXISTS (SELECT 1 FROM network_keys WHERE key = ?1 AND fid = ?2 AND revoked IS NULL)
@@ -146,7 +153,7 @@ export async function setSeen(context: Context, viewer: Viewer, request: Request
  */
 export async function testPush(context: Context, viewer: Viewer) {
   await checkDaily(context, viewer.fid, "tests", "That's enough test notifications for today. Try again tomorrow.");
-  const target = await context.db.prepare("SELECT network_key, fid, relay, handle, key FROM push_targets WHERE network_key = ?")
+  const target = await context.db.prepare("SELECT network_key, fid, relay, handle, key, level, tz FROM push_targets WHERE network_key = ?")
     .bind(viewer.networkKey).first<Target>();
   const key = target ? fromHex(target.key) : null;
   if (!target || key?.length !== 32) throw problem("no-push");
@@ -170,12 +177,33 @@ interface Target {
   relay: string;
   handle: string;
   key: string;
+  /** What the device chose, and where it is, as the statement that found it read them. */
+  level: string;
+  tz: string;
 }
 
 interface Outgoing {
   target: Target;
   note: Note;
   collapse?: string;
+}
+
+/**
+ * The cap, where every note but Debug's test leaves: whatever found these devices, a device set to twice a day is sent
+ * at most DIGEST_CAP notes about new posts a day, counted in the database as each goes. One over is
+ * dropped and logged, never sent late.
+ */
+async function capped(context: Context, outgoing: Outgoing[]): Promise<Outgoing[]> {
+  const counting = outgoing.filter(({ target, note }) => note.kind === "post" && target.level === "digest");
+  let counted = new Set<string>();
+  if (counting.length) {
+    const days = [...new Map(counting.map(({ target }) => [target.network_key, dayIn(target.tz, context.now)]))];
+    const rows = await context.db.prepare(PUSH_SQL.capped).bind(JSON.stringify(days), DIGEST_CAP).all<{ network_key: string }>();
+    counted = new Set(rows.results.map((row) => row.network_key));
+  }
+  const going = withinCap(outgoing, counted);
+  if (going.length < outgoing.length) console.error(`held back ${outgoing.length - going.length} notes about new posts: past a device's cap`);
+  return going;
 }
 
 async function select(context: Context, sql: string, ...params: unknown[]): Promise<Target[]> {
@@ -185,6 +213,33 @@ async function select(context: Context, sql: string, ...params: unknown[]): Prom
 async function username(context: Context, fid: number) {
   const row = await context.db.prepare(PUSH_SQL.username).bind(fid).first<{ username: string | null }>();
   return displayUsername(fid, row?.username ?? null);
+}
+
+/**
+ * How long a note's links to its face and picture last. Apple keeps a note for a phone that's off, so
+ * these outlast the hour or two an answer's links get. A week on, the note shows its words alone.
+ */
+const NOTE_LINK_HOURS = 7 * 24;
+
+/**
+ * What a note says of pictures, for one event: the face of who it's about, when they have a picture
+ * here, and the post's first picture. A face is looked up once, and nothing is read or signed until a
+ * note needs it.
+ */
+function noteLinks(context: Context) {
+  let links: Promise<MediaLinks> | undefined;
+  const faces = new Map<number, Promise<string | null>>();
+  return async (fid: number, picture: string | null = null): Promise<Pick<Note, "face" | "picture">> => {
+    let face = faces.get(fid);
+    if (!face) {
+      face = context.db.prepare(PUSH_SQL.face).bind(fid).first<{ media: string | null }>().then((row) => row?.media ?? null);
+      faces.set(fid, face);
+    }
+    const media = await face;
+    if (!media && !picture) return {};
+    const made = await (links ??= mediaLinks(context, NOTE_LINK_HOURS));
+    return { ...(media ? { face: made.path(media, "thumb") } : {}), ...(picture ? { picture: made.path(picture, "display") } : {}) };
+  };
 }
 
 /** A note about no post. */
@@ -200,12 +255,18 @@ export interface NewPost {
   fid: number;
   hash: string;
   parent: string | null;
+  /** The post a reply's conversation started from, which a tapped note opens. */
+  root: string | null;
   parentFid: number | null;
+  /** For a reply to a story, the story's author, who hears of it as a reply. */
+  storyFid?: number | null;
   /** With mentions as @username. */
   text: string;
   /** Members it mentions, without its author. */
   mentioned: number[];
   pictures: number;
+  /** Its first picture's ID, or null. */
+  picture: string | null;
   /** Every member's username, as the post was checked with. */
   names: Map<number, string>;
 }
@@ -220,16 +281,37 @@ export function notifyPost(context: Context, post: NewPost) {
   later(context, "post", async () => {
     const author = post.names.get(post.fid) ?? displayUsername(post.fid, null);
     const note = (kind: NoteKind): Note =>
-      ({ v: 1, kind, fid: post.fid, username: author, text: post.text, pictures: post.pictures, post: post.hash, thread: post.parent ?? post.hash });
+      ({ v: 1, kind, fid: post.fid, username: author, text: post.text, pictures: post.pictures, post: post.hash, thread: post.root ?? post.parent ?? post.hash });
+    const links = noteLinks(context);
+    /** One post from one person: the note carries their face and the post's picture. */
+    const pictured = async (kind: NoteKind): Promise<Note> => ({ ...note(kind), ...(await links(post.fid, post.picture)) });
     const outgoing: Outgoing[] = [];
     const told = new Set([post.fid]);
     if (post.parentFid !== null && !told.has(post.parentFid)) {
-      for (const target of await select(context, PUSH_SQL.reply, post.parentFid, post.fid)) outgoing.push({ target, note: note("reply") });
+      const targets = await select(context, PUSH_SQL.reply, post.parentFid, post.fid);
+      if (targets.length) {
+        const replyNote = await pictured("reply");
+        for (const target of targets) outgoing.push({ target, note: replyNote });
+      }
       told.add(post.parentFid);
+    }
+    // A reply to a story is a reply to its author, with `story` so an app can say so. Older apps read a reply.
+    const storyFid = post.storyFid ?? null;
+    if (storyFid !== null && !told.has(storyFid)) {
+      const targets = await select(context, PUSH_SQL.reply, storyFid, post.fid);
+      if (targets.length) {
+        const storyNote: Note = { ...(await pictured("reply")), story: true };
+        for (const target of targets) outgoing.push({ target, note: storyNote });
+      }
+      told.add(storyFid);
     }
     const mentioned = [...new Set(post.mentioned)].filter((fid) => !told.has(fid));
     if (mentioned.length) {
-      for (const target of await select(context, PUSH_SQL.mention, JSON.stringify(mentioned), post.fid)) outgoing.push({ target, note: note("mention") });
+      const targets = await select(context, PUSH_SQL.mention, JSON.stringify(mentioned), post.fid);
+      if (targets.length) {
+        const mentionNote = await pictured("mention");
+        for (const target of targets) outgoing.push({ target, note: mentionNote });
+      }
       for (const fid of mentioned) told.add(fid);
     }
     if (post.parent === null) {
@@ -239,9 +321,25 @@ export function notifyPost(context: Context, post: NewPost) {
       // A post costs what it writes, so its author's day counts the row it moves for each device it reaches.
       const written = counted.meta.rows_written ?? 0;
       if (written > 0) await countDaily(context, post.fid, "writes", written).run();
-      for (const row of counted.results) {
-        const usernames = (JSON.parse(row.post_fids) as number[]).map((fid) => post.names.get(fid) ?? displayUsername(fid, null));
-        outgoing.push({ target: row, note: { ...note("post"), count: row.post_count, usernames }, collapse: await collapseFor(row.handle, hour) });
+      if (counted.results.length) {
+        const parsedFids = counted.results.map((row) => JSON.parse(row.post_fids) as number[]);
+        const missingFids = [...new Set(parsedFids.flat())].filter((fid) => !post.names.has(fid));
+        if (missingFids.length) {
+          const extra = await context.db
+            .prepare("SELECT fid, username FROM members WHERE fid IN (SELECT value FROM json_each(?1))")
+            .bind(JSON.stringify(missingFids))
+            .all<{ fid: number; username: string | null }>();
+          for (const row of extra.results) post.names.set(row.fid, displayUsername(row.fid, row.username));
+        }
+        // The hour's first post shows as its author's; after that the note counts posts, with no one face.
+        const firstNote = counted.results.some((row) => row.post_count === 1) ? await pictured("post") : undefined;
+        const multiNote = note("post");
+        const collapses = await Promise.all(counted.results.map((row) => collapseFor(row.handle, hour)));
+        counted.results.forEach((row, index) => {
+          const usernames = parsedFids[index]!.map((fid) => post.names.get(fid) ?? displayUsername(fid, null));
+          const one = row.post_count === 1 ? firstNote! : multiNote;
+          outgoing.push({ target: row, note: { ...one, count: row.post_count, usernames }, collapse: collapses[index]! });
+        });
       }
     }
     await deliver(context, outgoing);
@@ -276,50 +374,48 @@ export async function sendDigests(context: Context): Promise<number> {
   const name = (fid: number) => names.get(fid) ?? displayUsername(fid, null);
   // A summary of one post says what it says, as a new post's note does.
   const single = [...new Set(going.filter((row) => row.count === 1).map((row) => row.post!))];
-  const posts = new Map<string, { text: string; pictures: number }>();
+  const posts = new Map<string, { text: string; pictures: number; picture: string | null }>();
   if (single.length) {
     const rows = await context.db.prepare(PUSH_SQL.digestPosts).bind(JSON.stringify(single))
       .all<{ hash: string; text: string; mentions: string; embeds: string }>();
     for (const row of rows.results) {
       const mentions = JSON.parse(row.mentions) as { fid: number; position: number }[];
       const text = joinMentions({ text: row.text, fids: mentions.map((item) => item.fid), positions: mentions.map((item) => item.position) }, names);
-      const pictures = (JSON.parse(row.embeds) as { kind: string }[]).filter((item) => item.kind === "image").length;
-      posts.set(row.hash, { text, pictures });
+      const pictures = (JSON.parse(row.embeds) as { kind: string; id?: string }[]).flatMap((item) => (item.kind === "image" && item.id ? [item.id] : []));
+      posts.set(row.hash, { text, pictures: pictures.length, picture: pictures[0] ?? null });
     }
   }
-  const outgoing: Outgoing[] = [];
-  for (const row of going) {
+  const links = noteLinks(context);
+  const outgoing: Outgoing[] = await Promise.all(going.map(async (row) => {
     const authors = JSON.parse(row.fids) as number[];
     const shown = row.count === 1 ? posts.get(row.post!) : undefined;
+    const [media, collapse] = await Promise.all([
+      shown ? links(authors[0]!, shown.picture) : Promise.resolve({}),
+      collapseFor(row.handle, "digest"),
+    ]);
     const note: Note = {
       v: 1, kind: "post", fid: authors[0]!, username: name(authors[0]!), text: shown?.text ?? "", pictures: shown?.pictures ?? 0,
       post: row.post, thread: row.post, count: row.count, usernames: authors.map(name),
+      ...media,
     };
-    outgoing.push({ target: row, note, collapse: await collapseFor(row.handle, "digest") });
-  }
+    return { target: row, note, collapse };
+  }));
   // Due once, whether or not a summary went, so a device isn't looked at again until its next slot.
-  const marks = due.map((row) => [row.network_key, row.slot, going.includes(row) ? row.newest : 0]);
+  const goingSet = new Set(going);
+  const marks = due.map((row) => [row.network_key, row.slot, goingSet.has(row) ? row.newest : 0]);
   await context.db.prepare(PUSH_SQL.digested).bind(JSON.stringify(marks)).run();
   return deliver(context, outgoing, DIGEST_CALLS);
 }
 
-/** Someone who waited is let in, by the admin or by a follow: their devices hear "You're in". */
-export function notifyApproved(context: Context, fid: number) {
-  later(context, "approval", async () => {
-    const targets = await select(context, PUSH_SQL.approved, fid);
-    if (!targets.length) return;
-    const note = plain("approved", fid, await username(context, fid));
-    await deliver(context, targets.map((target) => ({ target, note })));
-  });
-}
-
-/** Someone asked to join: the admin hears of it, unless they turned join requests off. */
-export function notifyRequest(context: Context, fid: number, name: string | null) {
+/** Someone opened an account with an invite: the admin hears of it, unless they turned join notes off. */
+export function notifyJoined(context: Context, fid: number, name: string | null) {
   const admin = context.adminFid;
   if (admin === null || admin === fid) return;
-  later(context, "request", async () => {
-    const note = plain("request", fid, displayUsername(fid, name));
-    await deliver(context, (await select(context, PUSH_SQL.requests, admin)).map((target) => ({ target, note })));
+  later(context, "joined", async () => {
+    const targets = await select(context, PUSH_SQL.requests, admin);
+    if (!targets.length) return;
+    const note = { ...plain("joined", fid, displayUsername(fid, name)), ...(await noteLinks(context)(fid)) };
+    await deliver(context, targets.map((target) => ({ target, note })));
   });
 }
 
@@ -330,7 +426,7 @@ export function notifyReport(context: Context, report: { fid: number; post: stri
   later(context, "report", async () => {
     const targets = await select(context, PUSH_SQL.reports, admin);
     if (!targets.length) return;
-    const note = plain("report", report.fid, await username(context, report.fid), report.note, report.post, report.thread);
+    const note = { ...plain("report", report.fid, await username(context, report.fid), report.note, report.post, report.thread), ...(await noteLinks(context)(report.fid)) };
     await deliver(context, targets.map((target) => ({ target, note })));
   });
 }
@@ -345,28 +441,53 @@ interface Sealed {
 
 /**
  * Seals each note for its device and sends them, 40 to a call, to relays this network still lists,
- * in at most `calls` calls. Answers how many it made.
+ * in at most `calls` calls. Answers how many it made. Notes about new posts pass the cap first.
  */
 async function deliver(context: Context, outgoing: Outgoing[], most = CALLS_PER_EVENT): Promise<number> {
   const listed = new Set(relays(context.env));
-  const byRelay = new Map<string, Sealed[]>();
   const seen = new Set<string>();
-  for (const { target, note, collapse } of outgoing) {
+  const encoded = new Map<Note, Uint8Array>();
+  const pending: { relay: string; handle: string; key: Uint8Array; bytes: Uint8Array; collapse?: string }[] = [];
+  for (const { target, note, collapse } of await capped(context, outgoing)) {
     const key = fromHex(target.key);
     const id = `${target.relay} ${target.handle}`;
     if (!listed.has(target.relay) || seen.has(id) || key?.length !== 32) continue;
     seen.add(id);
-    const notes = byRelay.get(target.relay) ?? [];
-    notes.push({ handle: target.handle, sealed: await seal(key, noteBytes(note)), ...(collapse ? { collapse } : {}) });
-    byRelay.set(target.relay, notes);
+    let bytes = encoded.get(note);
+    if (!bytes) {
+      bytes = noteBytes(note);
+      encoded.set(note, bytes);
+    }
+    pending.push({ relay: target.relay, handle: target.handle, key, bytes, ...(collapse ? { collapse } : {}) });
   }
-  let calls = 0;
+  const sealedAll = await Promise.all(
+    pending.map(async (item): Promise<{ relay: string; note: Sealed }> => ({
+      relay: item.relay,
+      note: { handle: item.handle, sealed: await seal(item.key, item.bytes), ...(item.collapse ? { collapse: item.collapse } : {}) },
+    })),
+  );
+  const byRelay = new Map<string, Sealed[]>();
+  for (const { relay, note } of sealedAll) {
+    const notes = byRelay.get(relay) ?? [];
+    notes.push(note);
+    byRelay.set(relay, notes);
+  }
+  const chunks: { relay: string; notes: Sealed[] }[] = [];
   for (const [relay, notes] of byRelay) {
-    for (let at = 0; at < notes.length && calls < most; at += NOTES_PER_CALL, calls++) {
-      await send(context, relay, notes.slice(at, at + NOTES_PER_CALL));
+    for (let at = 0; at < notes.length && chunks.length < most; at += NOTES_PER_CALL) {
+      chunks.push({ relay, notes: notes.slice(at, at + NOTES_PER_CALL) });
     }
   }
-  return calls;
+  let index = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(RELAY_CONCURRENCY, chunks.length) }, async () => {
+      while (index < chunks.length) {
+        const chunk = chunks[index++]!;
+        await send(context, chunk.relay, chunk.notes);
+      }
+    }),
+  );
+  return chunks.length;
 }
 
 /** What a relay said of a call: the handles it says are gone, and why each note it didn't pass on didn't go. */

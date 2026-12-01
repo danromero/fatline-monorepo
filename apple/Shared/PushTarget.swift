@@ -37,7 +37,7 @@ struct PushChoices: Codable, Equatable, Hashable, Sendable {
     }
 
     /// New posts you haven't read at 9 a.m. and 9 p.m. with replies and mentions at once, the default
-    /// (design/push-digest-plan.md); each new post, replies, and mentions; replies and mentions; or nothing.
+    /// (docs/NETWORK.md, Twice a day); each new post, replies, and mentions; replies and mentions; or nothing.
     var level = Level.digest
     /// The admin's own switches, whatever the level.
     var requests = true

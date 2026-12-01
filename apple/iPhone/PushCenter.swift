@@ -4,7 +4,7 @@ import UserNotifications
 
 /// Notifications on iPhone: the device token, iOS's permission and its one alert, the badge, and where
 /// a tapped notification goes. The networks' side, `PushRegistrar`, runs inside `NetworkModel`; this
-/// feeds it what iOS says. design/push-notifications-plan.md, Phase 3.
+/// feeds it what iOS says.
 @MainActor
 @Observable
 final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
@@ -12,6 +12,8 @@ final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
 
     /// What iOS allows, read at launch and each time the app comes forward.
     private(set) var authorization = UNAuthorizationStatus.notDetermined
+    /// False until that first read, while `authorization` only looks like iOS never asked.
+    private(set) var authorizationKnown = false
     /// Notifications are off for Fatline in iOS Settings.
     var offInSettings: Bool { authorization == .denied }
     private var allowed: Bool { [.authorized, .provisional, .ephemeral].contains(authorization) }
@@ -66,20 +68,29 @@ final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
     /// Reads what iOS allows; a change tells the networks.
     func refreshAuthorization() async {
         authorization = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        authorizationKnown = true
         await networks?.pushReady(token: token, allowed: allowed)
     }
 
-    /// iOS's own alert, with no screen of Fatline's before it: as Request sent appears, on Open after
-    /// You're in, and for someone already in a network, once. iOS shows it only until it's answered.
-    /// With `host` waiting on its admin, the join goes again with a handle, so it hears "You're in."
+    /// iOS's own alert, after the notifications step's Turn On Notifications (NetworkNotificationsAsk),
+    /// and from Settings › Notifications for someone who chose Not Now. iOS shows it only until it's
+    /// answered. With `host` waiting on its admin, the join goes again with a handle, so it hears "You're in."
     func ask(for host: String?) async {
+        await answer()
         await refreshAuthorization()
-        if authorization == .notDetermined {
-            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound])
-            await refreshAuthorization()
-            LaunchLog.record(.info, "Notifications", allowed ? "Allowed" : "Not allowed")
-        }
         if let host, allowed { await networks?.pushForWaiting(host) }
+    }
+
+    /// iOS's alert and the person's answer, and no more: the networks are told after, by `ask`, so a
+    /// screen waiting on the answer isn't kept waiting on them.
+    func answer() async {
+        let center = UNUserNotificationCenter.current()
+        authorization = await center.notificationSettings().authorizationStatus
+        authorizationKnown = true
+        guard authorization == .notDetermined else { return }
+        _ = try? await center.requestAuthorization(options: [.alert, .badge, .sound])
+        authorization = await center.notificationSettings().authorizationStatus
+        LaunchLog.record(.info, "Notifications", allowed ? "Allowed" : "Not allowed")
     }
 
     /// Activity opened in `host`, so its replies and mentions are seen.

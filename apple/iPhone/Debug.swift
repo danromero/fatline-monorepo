@@ -1,7 +1,6 @@
 import SwiftUI
 
-// Debug, at the bottom of Settings: Run Checks and the Launch Log for the place Settings belongs to, a
-// network or Farcaster, never both. One button copies a short report to paste into a message. From
+// Debug, at the bottom of Settings: Run Checks and the Launch Log for the network Settings belongs to. One button copies a short report to paste into a message. From
 // the Fatline Debug menu canvas, approved November 19, 2026.
 
 /// Where Debug goes.
@@ -9,18 +8,49 @@ enum DebugRoute: Hashable {
     case checks, log, pushTest
 }
 
-/// The Debug row at the bottom of Settings, in a group of its own, with the build under it.
+/// The last group in Settings: What's New, then Debug, with the build under them.
 struct DebugSettingsEntry: View {
+    /// Every release note.
+    var whatsNew: (() -> Void)? = nil
+    /// Labs, and what it has on.
+    var labs: (() -> Void)? = nil
+    var labsValue: String? = nil
     let open: () -> Void
+
+    @Environment(NetworkModel.self) private var networks
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             CastDivider()
+            // While the notice about Farcaster leaving is on, for the people it's for: the notice again,
+            // so Tethys's two links outlast its Continue ([owner], November 29, 2026).
+            if let notice = FarcasterNotices.standing {
+                Button {
+                    FarcasterNoticeWindow.show(notice, networks: FarcasterNotices.staying(networks.memberships)) {}
+                } label: {
+                    SettingsRow(symbol: "megaphone", title: "Farcaster Is Leaving")
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings-farcaster-notice")
+                TextColumnDivider()
+            }
+            if let whatsNew {
+                Button(action: whatsNew) { SettingsRow(symbol: "sparkles", title: "What’s New") }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings-whats-new")
+                TextColumnDivider()
+            }
+            if let labs {
+                Button(action: labs) { SettingsRow(symbol: "flask", title: "Labs", value: labsValue) }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings-labs")
+                TextColumnDivider()
+            }
             Button(action: open) { SettingsRow(symbol: "ladybug", title: "Debug") }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("settings-debug")
             CastDivider()
-            Text(verbatim: FeedModel.versionLine)
+            Text(verbatim: Platform.versionLine)
                 .font(FatlineStyle.meta)
                 .foregroundStyle(FatlineStyle.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -34,13 +64,18 @@ struct DebugSettingsEntry: View {
 
 /// Debug itself: Run Checks and the Launch Log.
 struct DebugView: View {
-    /// The Launch Log's scope: the network's host, or `LaunchLog.farcaster`.
+    /// The Launch Log's scope: the network's host.
     let scope: String
-    /// A network's Debug offers Send Test Notification; Farcaster's has no notifications.
+    /// A network's Debug offers Send Test Notification.
     var testsNotifications = false
     /// Debug builds only: forgets every network on this iPhone, for testing.
     var forgetNetworks: (() -> Void)? = nil
     let open: (DebugRoute) -> Void
+
+    #if DEBUG
+    @Environment(NetworkModel.self) private var networks: NetworkModel?
+    @State private var noCopiedLink = false
+    #endif
 
     var body: some View {
         let launches = LaunchLog.launches(scope: scope).count
@@ -64,8 +99,8 @@ struct DebugView: View {
                 }
                 CastDivider()
                 Text(testsNotifications
-                     ? "Checks only read. A test notification goes to this iPhone alone. A report leaves out keys, tokens, post text, drafts, and your recovery phrase."
-                     : "Checks only read. A report leaves out keys, tokens, post text, drafts, and your recovery phrase.")
+                     ? "Checks only read. A test notification goes to this iPhone alone. A report leaves out keys, tokens, post text, and drafts."
+                     : "Checks only read. A report leaves out keys, tokens, post text, and drafts.")
                     .font(FatlineStyle.meta)
                     .foregroundStyle(FatlineStyle.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -74,13 +109,23 @@ struct DebugView: View {
                     .padding(.trailing, FatlineStyle.gutter)
                     .padding(.top, FatlineStyle.itemGap)
                 #if DEBUG
-                if let forgetNetworks {
+                if networks != nil || forgetNetworks != nil {
                     VStack(spacing: 0) {
                         CastDivider()
-                        Button(action: forgetNetworks) {
-                            SettingsRow(symbol: "trash", title: "Forget Networks on This iPhone", trailing: nil)
+                        if let networks {
+                            Button { approveCopiedLink(networks) } label: {
+                                SettingsRow(symbol: "desktopcomputer", title: "Approve Copied Web Link", value: noCopiedLink ? "No link" : nil, trailing: nil)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("debug-approve-copied-link")
                         }
-                        .buttonStyle(.plain)
+                        if let forgetNetworks {
+                            if networks != nil { TextColumnDivider() }
+                            Button(action: forgetNetworks) {
+                                SettingsRow(symbol: "trash", title: "Forget Networks on This iPhone", trailing: nil)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         CastDivider()
                     }
                     .padding(.top, FatlineStyle.sectionGap)
@@ -93,6 +138,23 @@ struct DebugView: View {
         .background(FatlineStyle.paper.ignoresSafeArea())
         .fatlineTitle("Debug")
     }
+
+    #if DEBUG
+    /// Asks about the browser whose sign-in link is on the clipboard, as opening the link would. Beside
+    /// the TestFlight app, which shares the link's domain and the `fatline` scheme, iOS may hand a
+    /// scanned code to that app instead of this one. Camera's Copy Link, then this row, always lands here.
+    private func approveCopiedLink(_ networks: NetworkModel) {
+        let board = UIPasteboard.general
+        let url = board.url ?? board.string.flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard let link = url.flatMap({ BrowserLink($0) }) else {
+            noCopiedLink = true
+            return
+        }
+        noCopiedLink = false
+        // No Add Network from here: this is for a network this iPhone is already in.
+        BrowserApprovalSheet.present(link, networks: networks) { _ in }
+    }
+    #endif
 }
 
 /// Runs the checks as soon as it opens: a row while they run, then problems first and every group
@@ -350,7 +412,7 @@ struct LaunchLogView: View {
 
     private func copy() {
         let system = ProcessInfo.processInfo.operatingSystemVersion
-        let lines = ["Fatline launch log · \(place)", "\(FeedModel.versionLine) · \(Platform.systemName) \(system.majorVersion).\(system.minorVersion)", ""]
+        let lines = ["Fatline launch log · \(place)", "\(Platform.versionLine) · \(Platform.systemName) \(system.majorVersion).\(system.minorVersion)", ""]
             + LaunchLog.reportLines(scope: scope) + ["", DebugReport.leavesOut]
         Platform.copyToClipboard(lines.joined(separator: "\n"))
         Platform.haptic(.tap)

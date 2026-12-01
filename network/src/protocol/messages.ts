@@ -1,6 +1,8 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import { fromHex, Protobuf, toHex } from "./protobuf.ts";
-import { byteLength, characterCount, joinMentions, MAX_CHARACTERS, MAX_EMBEDS, MAX_TEXT_BYTES, MAX_URL_BYTES, splitMentions } from "./text.ts";
+import {
+  byteLength, characterCount, joinMentions, MAX_CHARACTERS, MAX_LINKS, MAX_PICTURES, MAX_STORY_CHARACTERS, MAX_TEXT_BYTES, MAX_URL_BYTES, splitMentions, STORY_MARK,
+} from "./text.ts";
 
 /** Message types a network accepts. Farcaster's numbers. */
 export const MessageType = { castAdd: 1, castRemove: 2, reactionAdd: 3, reactionRemove: 4 } as const;
@@ -37,7 +39,7 @@ export interface Draft {
   /** Lowercase usernames of members who can be mentioned, and their FIDs. */
   handles?: Map<string, number>;
   embeds?: Embed[];
-  /** Set for a reply. Must be a top-level post. */
+  /** Set for a reply, to a post or another reply. */
   parent?: PostRef;
 }
 
@@ -94,7 +96,9 @@ function checkURL(url: string) {
 /** A post, or a reply when `draft.parent` is set. Applies the rules in docs/NETWORK.md that a client can check. */
 export async function makePost(fid: number, draft: Draft, signer: Signer, date: Date = new Date()): Promise<SignedMessage> {
   const embeds = draft.embeds ?? [];
-  if (embeds.length > MAX_EMBEDS) throw new DraftError("At most 2 attachments");
+  const pictures = embeds.filter((embed) => "url" in embed && isImageURL(embed.url)).length;
+  if (pictures > MAX_PICTURES) throw new DraftError("At most 10 pictures");
+  if (embeds.length - pictures > MAX_LINKS) throw new DraftError("At most 2 links or quoted posts");
   const split = splitMentions(draft.text, draft.handles ?? new Map());
   const usernames = new Map([...(draft.handles ?? new Map())].map(([name, id]) => [id, name]));
   if (characterCount(joinMentions(split, usernames)) > MAX_CHARACTERS) throw new DraftError("Over 280 characters");
@@ -126,6 +130,36 @@ export async function makePost(fid: number, draft: Draft, signer: Signer, date: 
   return signMessage(MessageType.castAdd, body.data, fid, signer, date);
 }
 
+/** A story: one line of text, one of the network's own images (`imageURL`), or both. */
+export interface StoryDraft {
+  text?: string;
+  image?: string;
+}
+
+/**
+ * A story (docs/NETWORK.md, Stories): text (4), at most one image (6), and STORY_MARK as its
+ * `parent_url` (7), which the signature covers. No mentions, parent, links, or quotes.
+ */
+export async function makeStory(fid: number, draft: StoryDraft, signer: Signer, date: Date = new Date()): Promise<SignedMessage> {
+  const text = draft.text ?? "";
+  if (/[\r\n\u2028\u2029]/.test(text)) throw new DraftError("A story is one line");
+  if (characterCount(text) > MAX_STORY_CHARACTERS) throw new DraftError("Over 140 characters");
+  if (byteLength(text) > MAX_TEXT_BYTES) throw new DraftError("Text too long");
+  if (text.trim() === "" && !draft.image) throw new DraftError("Nothing to post");
+  if (draft.image && !isImageURL(draft.image)) throw new DraftError("A story's picture is one uploaded to the network");
+
+  const body = new Protobuf();
+  if (text !== "") body.string(4, text);
+  if (draft.image) {
+    checkURL(draft.image);
+    const encoded = new Protobuf();
+    encoded.string(1, draft.image);
+    body.bytes(6, encoded.data);
+  }
+  body.string(7, STORY_MARK);
+  return signMessage(MessageType.castAdd, body.data, fid, signer, date);
+}
+
 /** Deletes one of your own posts or replies. */
 export async function makeRemoval(fid: number, target: string, signer: Signer, date: Date = new Date()): Promise<SignedMessage> {
   const hash = fromHex(target.toLowerCase());
@@ -150,3 +184,15 @@ export const makeUnlike = (fid: number, target: PostRef, signer: Signer, date: D
 
 /** The address an image takes inside a signed message. */
 export const imageURL = (host: string, id: string) => `https://${host}/m/${id}`;
+
+/** The path of an image uploaded to a network, `/m/<id>`. Only the network's own host makes it one. */
+const IMAGE_PATH = /^\/m\/([A-Za-z0-9_-]{1,64})$/;
+
+/** Whether a link has an uploaded image's form, on any host: a client's count, which the server makes exact. */
+function isImageURL(url: string): boolean {
+  try {
+    return IMAGE_PATH.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}

@@ -1,9 +1,9 @@
 import SwiftUI
 
 /// Settings for the network that's showing, the last tab: you there with the network's name and
-/// address, then Profile, Notifications, Members, and Manage Network for admins, Debug and the version, and Leave at
+/// address, then Profile, Notifications, Muted, and Manage Network for admins, Debug and the version, and Leave at
 /// the bottom, apart so it's hard to reach by accident. A network that hasn't let you in has Debug and
-/// Remove from This iPhone. It follows the Farcaster Settings row for row.
+/// Remove from This iPhone.
 struct NetworkSettingsView: View {
     let membership: NetworkMembership
     let open: (NetworkSettingsRoute) -> Void
@@ -17,6 +17,7 @@ struct NetworkSettingsView: View {
     @State private var leaving = false
 
     private var approved: Bool { membership.status == .approved }
+    private var mutedCount: Int { model.members.filter(\.muted).count }
     private var handle: String { model.you?.handle ?? model.handle(for: membership.fid) }
     private var picture: URL? { model.you?.avatar.flatMap { FeedCast.networkMediaURL($0, host: membership.host) } }
 
@@ -26,24 +27,33 @@ struct NetworkSettingsView: View {
                 CastDivider()
                 if approved {
                     IdentityRow(title: handle, meta: membership.host) {
-                        CastAvatar(url: picture, handle: handle)
+                        CastAvatar(url: picture, handle: handle, generated: GeneratedPicture(handle: handle))
                     }
                     CastDivider()
                     Button { open(.profile) } label: { SettingsRow(symbol: "person", title: "Profile") }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("network-settings-profile")
                     TextColumnDivider()
+                    // Any member, on a network that takes passkeys, where the app's own sheet serves its host
+                    // (NetworkPasskeys). A member who came with Farcaster banks one: it signs them in once the
+                    // network leaves Farcaster, and their recovery phrase does until then.
+                    if membership.takesPasskeys, PasskeySheet.canUseOwnSheet(membership.host) {
+                        Button { open(.passkeys) } label: { SettingsRow(symbol: "key", title: "Passkeys") }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("network-settings-passkeys")
+                        TextColumnDivider()
+                    }
                     Button { open(.notifications) } label: {
                         SettingsRow(symbol: "bell", title: "Notifications", value: model.pushChoices(for: membership.host).level.title)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("network-settings-notifications")
                     TextColumnDivider()
-                    Button { open(.members) } label: {
-                        SettingsRow(symbol: "person.2", title: "Members", value: model.members.isEmpty ? nil : "\(model.members.count)")
+                    Button { open(.muted) } label: {
+                        SettingsRow(symbol: "speaker.slash", title: "Muted", value: mutedCount == 0 ? nil : "\(mutedCount)")
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("network-settings-members")
+                    .accessibilityIdentifier("network-settings-muted")
                     TextColumnDivider()
                     if membership.isAdmin {
                         Button(action: manage) {
@@ -56,15 +66,19 @@ struct NetworkSettingsView: View {
                     }
                 }
                 // Run Checks, the Launch Log, and the build. Debug builds' Forget Networks is in there too.
-                DebugSettingsEntry { open(.debug) }
+                DebugSettingsEntry(whatsNew: { open(.whatsNew(readBefore: ReleaseNotes.shared.read)) },
+                                   labs: { open(.labs) }, labsValue: model.labsLobby ? "Lobby" : nil) { open(.debug) }
             }
         }
         .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) { bottom }
         .foregroundStyle(FatlineStyle.ink)
         .background(FatlineStyle.paper.ignoresSafeArea())
-        .fatlineTitle("Settings")
+        .networkTitle("Settings")
         .task {
+            // Each time Settings opens: a read that failed or timed out is kept nowhere, so the next opening
+            // asks again rather than leaving no Passkeys row for the launch.
+            if approved { await model.checkPasskeys(membership.host) }
             if membership.isAdmin && approved { waiting = try? await model.waitingRequests() }
         }
         .alert("Something went wrong", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
@@ -103,7 +117,8 @@ struct NetworkSettingsView: View {
         }
     }
 
-    /// Ends every session there and removes the network, so Farcaster shows, and this screen goes with it.
+    /// Ends every session there and removes the network, so another shows, or the first run, and this
+    /// screen goes with it.
     private func leave() {
         leaving = true
         Task {

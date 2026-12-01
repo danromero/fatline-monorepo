@@ -1,3 +1,4 @@
+import { features } from "./env.ts";
 import type { Context } from "./env.ts";
 
 /** Whether a request comes from a Mac build older than MINIMUM_MAC_VERSION. Reads nothing. */
@@ -39,4 +40,17 @@ export function olderThan(version: string, minimum: string): boolean {
     if (difference) return difference < 0;
   }
   return false;
+}
+
+/**
+ * Which of the apps a request comes from, by `Fatline-App` and `Fatline-Features`: "iphone" for an iPhone
+ * build that says it knows a network can leave Farcaster (`left-farcaster`), "iphone-old" for one that
+ * doesn't, "mac", or null for anything else, such as the web app, which the network serves, or a script.
+ */
+export type App = "iphone" | "iphone-old" | "mac";
+
+export function appOf(request: Request): App | null {
+  const header = request.headers.get("fatline-app")?.trim().toLowerCase() ?? "";
+  if (/^iphone\/\d/.test(header)) return features(request).has("left-farcaster") ? "iphone" : "iphone-old";
+  return macVersion(request) === null ? null : "mac";
 }

@@ -33,17 +33,6 @@ async function useUp(client: NetworkClient, leave = 0) {
 }
 
 describe("a day's sign-ins", () => {
-  test("past the limit, a waiting request's sign-in writes nothing", async () => {
-    const rae = newPerson(2401, "rae");
-    assert.equal(await joined(rae), "pending");
-    await useUp(as(rae));
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const response = await send(signed(as(rae)));
-      assert.equal(response.status, 429);
-      assert.equal(response.headers.get("x-rows-written"), "0");
-    }
-  });
-
   test("past the limit, a member's sign-in writes nothing", async () => {
     const code = await as(alice).createInvite();
     assert.equal(await joined(bob, code.code), "approved");
@@ -54,19 +43,19 @@ describe("a day's sign-ins", () => {
   });
 
   test("sign-ins sent at once at the limit get exactly what's left", async () => {
-    const sid = newPerson(2402, "sid");
-    assert.equal(await joined(sid), "pending");
+    const sid = newPerson("sid");
+    assert.equal(await joined(sid, (await as(alice).createInvite()).code), "approved");
     await useUp(as(sid), 2);
     const statuses = (await Promise.all(Array.from({ length: 10 }, () => send(signed(as(sid)))))).map((response) => response.status);
-    assert.equal(statuses.filter((status) => status === 202).length, 2, statuses.join(" "));
+    assert.equal(statuses.filter((status) => status === 200).length, 2, statuses.join(" "));
     assert.equal(statuses.filter((status) => status === 429).length, 8, statuses.join(" "));
   });
 
   test("a signature is used once, and one account's key can't spend another's day", async () => {
-    const tao = newPerson(2403, "tao");
-    assert.equal(await joined(tao), "pending");
+    const tao = newPerson("tao");
+    assert.equal(await joined(tao, (await as(alice).createInvite()).code), "approved");
     const body = signed(as(tao));
-    assert.equal((await send(body)).status, 202);
+    assert.equal((await send(body)).status, 200);
     const again = await send(body);
     assert.equal(again.status, 401);
     assert.match(await again.text(), /already used/);
@@ -80,7 +69,7 @@ describe("a day's sign-ins", () => {
   });
 
   test("a revoked key is still refused", async () => {
-    const uma = newPerson(2404, "uma");
+    const uma = newPerson("uma");
     const code = await as(alice).createInvite();
     assert.equal(await joined(uma, code.code), "approved");
     const out = await fixture.network.fetch(`/api/v1/admin/members/${uma.fid}/sign-out`, {

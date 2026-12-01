@@ -29,18 +29,39 @@ final class PushDeliveryTests: XCTestCase {
         return PushDelivery.make(userInfo: info, targets: [target])
     }
 
-    func testAReplyShowsTheSavedNameAndTheAppsWords() throws {
+    func testAReplyShowsWhoTheSavedNameAndTheAppsWords() throws {
         let delivery = try deliver(#""kind":"reply","fid":4,"username":"helen","text":"Count me in","post":"\#(reply)","thread":"\#(root)""#)
-        XCTAssertEqual(delivery.title, "Pine Street")
-        XCTAssertEqual(delivery.body, "@helen replied: Count me in")
+        XCTAssertEqual(delivery.title, "helen")
+        XCTAssertEqual(delivery.subtitle, "Pine Street")
+        XCTAssertEqual(delivery.body, "Replied: Count me in")
+        XCTAssertEqual(delivery.person, PushPerson(id: "pine.example/4", host: "pine.example", name: "helen", isFeedback: false, face: nil, conversation: "pine.example/\(root)"))
+        XCTAssertEqual(delivery.person?.initials, "HE")
+        XCTAssertNil(delivery.picture)
         XCTAssertEqual(delivery.thread, "pine.example", "Stacked by network")
         XCTAssertTrue(delivery.countsOnBadge)
         XCTAssertEqual(delivery.tap?.target, .thread(root, lit: reply), "The post, with the reply lit")
     }
 
+    func testTheFaceAndThePictureComeFromTheSavedNetwork() throws {
+        let signed = "e=1795900000&s=" + String(repeating: "s", count: 43), id = String(repeating: "a", count: 22)
+        let delivery = try deliver(#""kind":"reply","fid":4,"username":"helen","text":"","pictures":1,"post":"\#(reply)","thread":"\#(root)","face":"/media/\#(id)/thumb?\#(signed)","picture":"/media/\#(id)/display?\#(signed)""#)
+        XCTAssertEqual(delivery.body, "Replied with a picture")
+        XCTAssertEqual(delivery.person?.face, URL(string: "https://pine.example/media/\(id)/thumb?\(signed)"))
+        XCTAssertEqual(delivery.picture, URL(string: "https://pine.example/media/\(id)/display?\(signed)"))
+        // A link that names another server is dropped: the note shows initials and the words alone.
+        let elsewhere = try deliver(#""kind":"reply","fid":4,"username":"helen","text":"","pictures":1,"face":"https://evil.example/media/\#(id)/thumb?\#(signed)","picture":"//evil.example/a.png""#)
+        XCTAssertNotNil(elsewhere.person)
+        XCTAssertNil(elsewhere.person?.face)
+        XCTAssertNil(elsewhere.picture)
+        XCTAssertEqual(try deliver(#""kind":"reply","fid":0,"text":"Live""#).person?.isFeedback, true)
+    }
+
     func testAnHoursPostsAreOneLineAndOpenTheFeed() throws {
         let delivery = try deliver(#""kind":"post","fid":4,"username":"mika","text":"Hike?","post":"\#(root)","thread":"\#(root)","count":3,"usernames":["mika","sana","dave"]"#)
+        XCTAssertEqual(delivery.title, "Pine Street")
+        XCTAssertEqual(delivery.subtitle, "")
         XCTAssertEqual(delivery.body, "3 new posts from mika, sana, and dave")
+        XCTAssertNil(delivery.person, "Several people: the app's icon")
         XCTAssertFalse(delivery.countsOnBadge, "New posts aren't on the badge")
         XCTAssertEqual(delivery.tap?.target, .feed)
     }
@@ -59,6 +80,7 @@ final class PushDeliveryTests: XCTestCase {
                        .activity, "A reply with no post: Activity")
         XCTAssertEqual(try deliver(#""kind":"approved","fid":3,"username":"dwr","text":"","pictures":0"#).tap?.target, .feed)
         XCTAssertEqual(try deliver(#""kind":"request","fid":5,"username":"dave","text":"","pictures":0"#).tap?.target, .manage)
+        XCTAssertEqual(try deliver(#""kind":"joined","fid":7,"username":"sam","text":"","pictures":0"#).tap?.target, .feed)
         XCTAssertEqual(try deliver(#""kind":"report","fid":6,"username":"erin","text":"spam","post":"\#(root)","thread":"\#(root)""#).tap?.target, .manage)
         XCTAssertFalse(try deliver(#""kind":"approved","fid":3,"username":"dwr","text":"","pictures":0"#).countsOnBadge)
     }
@@ -99,8 +121,6 @@ final class PushDeliveryTests: XCTestCase {
         XCTAssertEqual(badge.add("cabin.example"), 3)
         XCTAssertEqual(badge.clear("pine.example"), 1, "Pine Street's Activity opened")
         XCTAssertEqual(badge.counts, ["cabin.example": 1])
-        badge.clearAll()
-        XCTAssertEqual(badge.total, 0)
     }
 
     func testOffHearsNothingUnlessAnAdminKeepsRequestsOrReports() {

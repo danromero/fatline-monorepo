@@ -20,6 +20,13 @@ final class BuildFeedTests: XCTestCase {
         XCTAssertEqual(BuildFeed.offer(feed(11), current: 9, announced: 10)?.build, 11)
     }
 
+    /// Activity's Open TestFlight stays after the alert's one offer, until this iPhone runs the build.
+    func testANewerBuildStaysAvailableAfterItsOffer() {
+        XCTAssertEqual(BuildFeed.newer(feed(10), than: 9)?.build, 10)
+        XCTAssertNil(BuildFeed.newer(feed(10), than: 10))
+        XCTAssertNil(BuildFeed.newer(feed(10, link: "https://example.com/join/SnTSSbrE"), than: 9))
+    }
+
     func testOnlyATestFlightLinkIsOffered() {
         XCTAssertNil(BuildFeed.offer(feed(10, link: "https://example.com/join/SnTSSbrE"), current: 9, announced: 0))
         XCTAssertNil(BuildFeed.offer(feed(10, link: "http://testflight.apple.com/join/SnTSSbrE"), current: 9, announced: 0))

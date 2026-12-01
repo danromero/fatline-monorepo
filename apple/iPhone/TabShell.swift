@@ -4,7 +4,7 @@ import SwiftUI
 // network's mark, which opens the network menu: the networks, Add Network, and Settings. Compose is a
 // glass circle at the bottom right, beside the tab bar, on Home and Activity.
 
-/// The tabs. Farcaster, and a network that hasn't let you in, have no Activity.
+/// The tabs. A network that hasn't let you in has no Activity.
 enum FatlineTab: Hashable {
     case home, activity
 }
@@ -45,8 +45,8 @@ struct FeedBar<Mark: View>: ToolbarContent {
     }
 }
 
-/// The system's menu from the mark, which grows out of its glass button: Farcaster and each network,
-/// with a check on the one showing, then Add Network and Settings. Under a network's own name is its
+/// The system's menu from the mark, which grows out of its glass button: each network, with a check on
+/// the one showing, then Add Network and Settings. Under a network's own name is its
 /// address, so a network can't pass for another, and "New posts" while it has news. A network that
 /// hasn't let you in shows its address and where it stands: Waiting, Not approved, or Removed.
 struct NetworkMenu<MenuLabel: View>: View {
@@ -59,7 +59,6 @@ struct NetworkMenu<MenuLabel: View>: View {
     var body: some View {
         Menu {
             Section {
-                Toggle(isOn: showing(nil)) { Text("Farcaster") }
                 ForEach(model.memberships) { membership in
                     Toggle(isOn: showing(membership.host)) {
                         Text(verbatim: membership.status == .approved ? membership.title : membership.host)
@@ -82,7 +81,7 @@ struct NetworkMenu<MenuLabel: View>: View {
     }
 
     /// On for the network showing. Turning one on shows it; turning the one showing off does nothing.
-    private func showing(_ host: String?) -> Binding<Bool> {
+    private func showing(_ host: String) -> Binding<Bool> {
         Binding(get: { model.selectedHost == host }, set: { on in
             guard on, model.selectedHost != host else { return }
             Platform.haptic(.pick)
@@ -179,13 +178,15 @@ struct IdentityRow<Lead: View>: View {
 /// way, sinking back, in less time. With Reduce Motion it only fades.
 private struct ToastPresence: ViewModifier {
     let shown: Bool
+    /// The edge it comes from: the bottom for the Farcaster feed's, the top for a network's.
+    let edge: VerticalEdge
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
             .opacity(shown ? 1 : 0)
-            .scaleEffect(shown || reduceMotion ? 1 : FatlineStyle.toastScale, anchor: .bottom)
-            .offset(y: shown || reduceMotion ? 0 : FatlineStyle.itemGap)
+            .scaleEffect(shown || reduceMotion ? 1 : FatlineStyle.toastScale, anchor: edge == .top ? .top : .bottom)
+            .offset(y: shown || reduceMotion ? 0 : (edge == .top ? -FatlineStyle.itemGap : FatlineStyle.itemGap))
             .accessibilityHidden(!shown)
             // Quick in, quicker out.
             .animation(shown ? .snappy(duration: 0.28) : .easeOut(duration: 0.18), value: shown)
@@ -193,13 +194,16 @@ private struct ToastPresence: ViewModifier {
 }
 
 extension View {
-    func toastPresence(_ shown: Bool) -> some View { modifier(ToastPresence(shown: shown)) }
+    func toastPresence(_ shown: Bool, from edge: VerticalEdge = .bottom) -> some View { modifier(ToastPresence(shown: shown, edge: edge)) }
 }
 
 extension AnyTransition {
     /// A toast's first appearance, which matches `toastPresence`.
-    static var toast: AnyTransition {
-        .opacity.combined(with: .scale(scale: FatlineStyle.toastScale, anchor: .bottom)).combined(with: .offset(y: FatlineStyle.itemGap))
+    static var toast: AnyTransition { toast(from: .bottom) }
+
+    static func toast(from edge: VerticalEdge) -> AnyTransition {
+        .opacity.combined(with: .scale(scale: FatlineStyle.toastScale, anchor: edge == .top ? .top : .bottom))
+            .combined(with: .offset(y: edge == .top ? -FatlineStyle.itemGap : FatlineStyle.itemGap))
     }
 }
 
@@ -256,5 +260,57 @@ struct TextColumnDivider: View {
     var body: some View {
         FatlineDivider(inset: FatlineStyle.gutter)
             .padding(.leading, FatlineStyle.textColumn - FatlineStyle.gutter)
+    }
+}
+
+// MARK: The home bar's strip
+
+extension EnvironmentValues {
+    /// The strip at the bottom of the screen where the home bar's swipe starts: the window's own bottom
+    /// inset, without the tab bar or the keyboard. Zero on an iPhone with a Home button.
+    @Entry var homeBarHeight: CGFloat = 0
+}
+
+extension View {
+    /// Measures the home bar's strip for `homeBarGuard`. Goes on the window's root view.
+    func measuresHomeBar() -> some View { modifier(HomeBarMeasure()) }
+
+    /// The feeds scroll under the home bar, so a swipe there to switch apps began on whatever row was
+    /// under it, and that row's tap went through: the post opened behind you, there when you came back
+    /// (November 24, 2026). Taps in the strip now go nowhere, except on the tab bar and Compose. Goes on a
+    /// tab's stack.
+    func homeBarGuard() -> some View { modifier(HomeBarGuard()) }
+}
+
+private struct HomeBarMeasure: ViewModifier {
+    @State private var height: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                // Under the keyboard too, so its inset isn't counted while typing.
+                Color.clear
+                    .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { height = $0 }
+                    .ignoresSafeArea(.keyboard)
+            }
+            .environment(\.homeBarHeight, height)
+    }
+}
+
+private struct HomeBarGuard: ViewModifier {
+    @Environment(\.homeBarHeight) private var height
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            Color.clear
+                .frame(height: height)
+                // Catches the touch, so the row under it never gets it. No gesture of its own: with a tap
+                // gesture it also took the taps on the tab bar's lower edge.
+                .contentShape(.rect)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                // Down to the screen's edge, and behind the keyboard while it's up.
+                .ignoresSafeArea(edges: .bottom)
+                .accessibilityHidden(true)
+        }
     }
 }

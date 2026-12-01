@@ -21,7 +21,7 @@ final class DebugReportTests: XCTestCase {
         ]
         let lines = DebugReport.text(header: header, groups: groups, checks: checks, log: []).components(separatedBy: "\n")
         XCTAssertEqual(lines[0], "Fatline report · 37 Club")
-        XCTAssertEqual(lines[1], "Fatline 0.1.1 (16) · iOS 27.1 · Farcaster ID 3")
+        XCTAssertEqual(lines[1], "Fatline 0.1.1 (16) · iOS 27.1 · Member 3")
         XCTAssertTrue(lines[2].hasSuffix(" · first launch after build 15"))
         XCTAssertEqual(lines[3], "1 problem · 3 checks · 4.8 s")
         XCTAssertEqual(lines[5], "✗ 37 Club: Pictures from the cache")

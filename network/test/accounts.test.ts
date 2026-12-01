@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
 import { NetworkClient, NetworkError } from "../client/client.ts";
-import { approveDevice, Ed25519Key } from "../client/keys.ts";
 import { makeRemoval } from "../src/protocol/messages.ts";
 import { newPerson } from "../client/local.ts";
 import { alice, bob, handles, now, rejects, useCabin } from "./fixtures.ts";
@@ -19,17 +18,17 @@ describe("what one account can add", () => {
       body: body ? JSON.stringify(body) : undefined,
     });
 
-  test("a waiting person keeps only their 10 newest network keys, and 10 devices", async () => {
-    const pat = newPerson(1601, "pat");
-    fixture.network.farcaster.add(pat);
-    const identity = await approveDevice(pat.phrase, pat.fid, Ed25519Key.random());
-    const keys = Array.from({ length: 12 }, () => NetworkClient.forNetwork(identity, fixture.network.host));
-    for (const key of keys) assert.equal(await key.join(), "pending");
+  test("an account keeps only its 10 newest network keys, and 10 devices", async () => {
+    const pat = newPerson("pat");
+    await joined(pat, (await as(alice).createInvite()).code);
+    assert.equal(await as(pat).signIn(), "approved");
+    const keys = Array.from({ length: 12 }, () => NetworkClient.forNetwork(as(pat).identity, fixture.network.host));
+    for (const key of keys) assert.equal(await key.join(), "approved");
     await rejects(keys[0]!.signIn(), 401, /doesn't know that key/);
-    assert.equal(await keys[11]!.signIn(), "pending");
+    assert.equal(await keys[11]!.signIn(), "approved");
 
-    for (let device = 1; device < 10; device++) assert.equal(await (await fixture.network.device(pat)).join(), "pending");
-    await rejects((await fixture.network.device(pat)).join(), 429, /too many devices/);
+    for (let device = 1; device < 10; device++) await fixture.device(pat);
+    await rejects(fixture.device(pat), 429, /too many devices/);
   });
 
   test("an account keeps its 20 newest sessions", async () => {
@@ -42,7 +41,7 @@ describe("what one account can add", () => {
   });
 
   test("a member can file 20 reports a day", async () => {
-    const quinn = newPerson(1602, "quinn");
+    const quinn = newPerson("quinn");
     assert.equal(await joined(quinn, (await as(alice).createInvite()).code), "approved");
     assert.equal(await as(quinn).signIn(), "approved");
     const post = await as(bob).post({ text: "Report me" });
@@ -53,7 +52,7 @@ describe("what one account can add", () => {
   });
 
   test("a member's changes are charged by the rows they write, 5,000 a day", async () => {
-    const rae = newPerson(1603, "rae");
+    const rae = newPerson("rae");
     assert.equal(await joined(rae, (await as(alice).createInvite()).code), "approved");
     assert.equal(await as(rae).signIn(), "approved");
     const early = await as(rae).post({ text: "Posted before the limit" });
@@ -81,32 +80,30 @@ describe("what one account can add", () => {
   });
 
   test("an account can sign in 100 times a day", async () => {
-    const tess = newPerson(1604, "tess");
+    const tess = newPerson("tess");
     assert.equal(await joined(tess, (await as(alice).createInvite()).code), "approved");
     for (let index = 0; index < 100; index++) assert.equal(await as(tess).signIn(), "approved");
     await rejects(as(tess).signIn(), 429, /signing in/);
     assert.equal(await as(bob).signIn(), "approved", "it's per account");
 
     // A device signed out everywhere keeps failing, without spending its owner's sign-ins.
-    const uma = newPerson(1605, "uma");
+    const uma = newPerson("uma");
     assert.equal(await joined(uma, (await as(alice).createInvite()).code), "approved");
     const stolen = as(uma);
     assert.equal(await stolen.signIn(), "approved");
     await fixture.network.fetch(`/api/v1/admin/members/${uma.fid}/sign-out`, { method: "POST", headers: { authorization: `Bearer ${as(alice).membership.token}` } });
     for (let index = 0; index < 101; index++) assert.equal(await stolen.signIn(), "refused");
-    const fresh = await fixture.network.device(uma);
-    assert.equal(await fresh.join(), "approved");
+    const fresh = await NetworkClient.openWelcomeBack(fixture.network.host, (await as(alice).welcomeBack(uma.fid)).code);
     assert.equal(await fresh.signIn(), "approved");
   });
 
   test("the admin is never shut out by the device limit", async () => {
-    for (let index = 0; index < 11; index++) assert.equal(await (await fixture.network.device(alice)).join(), "approved");
+    for (let index = 0; index < 11; index++) await fixture.device(alice);
   });
 
   test("an unchanged feed answers 304, and any change makes a new tag", async () => {
     // The device-limit test added 11 of the admin's devices, so the first one's key was let go. Sign in again.
-    const fresh = await fixture.network.device(alice);
-    assert.equal(await fresh.join(), "approved");
+    const fresh = await fixture.device(alice);
     assert.equal(await fresh.signIn(), "approved");
     devices.set(alice.fid, fresh);
     const read = (path: string, tag?: string) =>
@@ -133,20 +130,8 @@ describe("what one account can add", () => {
     assert.equal((await read(tag)).status, 304);
   });
 
-  test("someone waiting to join can't make members' feeds read again", async () => {
-    const read = (tag?: string) =>
-      fixture.network.fetch("/api/v1/feed", { headers: { authorization: `Bearer ${as(alice).membership.token}`, ...(tag ? { "if-none-match": tag } : {}) } });
-    const tag = (await read()).headers.get("etag")!;
-    const vic = newPerson(1606, "vic");
-    assert.equal(await joined(vic), "pending");
-    for (let index = 0; index < 3; index++) assert.equal(await as(vic).signIn(), "pending");
-    assert.equal((await read(tag)).status, 304);
-    await as(alice).approve(vic.fid);
-    assert.equal((await read(tag)).status, 200, "a new member does change it");
-  });
-
   test("a thread's replies come 200 to a page, and an unchanged thread answers 304", async () => {
-    const wes = newPerson(1607, "wes");
+    const wes = newPerson("wes");
     assert.equal(await joined(wes, (await as(alice).createInvite()).code), "approved");
     assert.equal(await as(wes).signIn(), "approved");
     const root = await as(wes).post({ text: "Long thread" });
@@ -186,25 +171,5 @@ describe("what one account can add", () => {
     assert.equal(muted.status, 200, "the muter's own feed changes");
     await as(alice).unmute(bob.fid);
     assert.equal((await read(tag)).status, 304, "and unmuting brings the same tag back");
-  });
-
-  test("a member's reads past a hundred rows count against 200,000 a day", async () => {
-    const yan = newPerson(1608, "yan");
-    assert.equal(await joined(yan, (await as(alice).createInvite()).code), "approved");
-    assert.equal(await as(yan).signIn(), "approved");
-    // A new cursor each time misses the cache, so each read reads the feed.
-    const cursor = (index: number) => Buffer.from(`${now() + 3600 - index}:0x${"f".repeat(40)}`).toString("base64url");
-    const read = (index: number) => fixture.network.fetch(`/api/v1/feed?cursor=${cursor(index)}`, { headers: { authorization: `Bearer ${as(yan).membership.token}` } });
-    let index = 0;
-    let status = 200;
-    for (; index < 5000 && status === 200; index++) {
-      const answers = await Promise.all(Array.from({ length: 50 }, (_, offset) => read(index * 50 + offset)));
-      status = answers.find((answer) => answer.status !== 200)?.status ?? 200;
-      await Promise.all(answers.map((answer) => answer.arrayBuffer()));
-    }
-    assert.equal(status, 429);
-    assert.ok(index > 2, `refused after ${index * 50} reads`);
-    assert.ok(await as(yan).post({ text: "Changes still work" }));
-    assert.equal((await fixture.network.fetch("/api/v1/feed", { headers: { authorization: `Bearer ${as(bob).membership.token}` } })).status, 200, "it's per member");
   });
 });

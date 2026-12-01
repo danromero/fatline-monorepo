@@ -1,12 +1,7 @@
 import SwiftUI
 
-// The join steps both apps draw: the address or invite code, where joining left things, and getting
-// started's choice between Farcaster and a private network. `NetworkJoiner` holds their logic, and each
-// app adds its own recovery phrase step.
-
-/// Getting started's choice: Farcaster or a private network to add, or a network already on this
-/// device, by its host.
-enum SetupChoice: Hashable { case farcaster, network, existing(String) }
+// The join step for an address or invite link, and the pieces the first run's steps share.
+// `NetworkJoiner` holds their logic.
 
 /// The network's address or invite code. As the first step of Add Network, its Back leaves the flow.
 struct NetworkAddressStep: View {
@@ -14,14 +9,20 @@ struct NetworkAddressStep: View {
     /// Set when this is the flow's first step, so the bar needs a Back of its own.
     var back: (() -> Void)?
     @FocusState private var fieldFocused: Bool
+    /// The clipboard holds a link, likely the invite the page's Download copied. Checked without
+    /// reading it, so iOS shows no alert; Paste reads it.
+    @State private var clipboardHasLink = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                FatlineStepHeader(title: "Add a network", instruction: "Enter the address or invite code you were given.")
+                // Leads with the link, since that's what an invite is. Opening it again from where it came
+                // fills this in; a fresh install from the invite page lands here without it.
+                FatlineStepHeader(title: "Add a network", instruction: "Open your invite link, or paste it here.")
                 VStack(alignment: .leading, spacing: FatlineStyle.itemGap) {
-                    TextField("Address or invite code", text: $joiner.address,
-                              prompt: Text(verbatim: "server.example").foregroundStyle(FatlineStyle.secondary))
+                    TextField("Invite link or address", text: $joiner.address,
+                              prompt: Text("Invite link or address").foregroundStyle(FatlineStyle.secondary))
                         .focused($fieldFocused)
                         .autocorrectionDisabled()
                         .addressKeyboard()
@@ -32,7 +33,7 @@ struct NetworkAddressStep: View {
                         .padding(FatlineStyle.fieldInset)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(FatlineStyle.quiet, in: .rect(cornerRadius: FatlineStyle.fieldRadius, style: .continuous))
-                        .accessibilityLabel("Address or invite code")
+                        .accessibilityLabel("Invite link or address")
                     if let error = joiner.error {
                         Text(error)
                             .font(FatlineStyle.meta)
@@ -48,12 +49,13 @@ struct NetworkAddressStep: View {
             .frame(maxWidth: .infinity)
         }
         .fatlineBottomAction {
-            Button(action: joiner.next) {
-                Text(joiner.checking ? "Checking…" : "Continue").frame(maxWidth: .infinity)
+            // Until something is typed, Paste is the step's button.
+            if offersPaste {
+                PasteActionButton(paste: paste)
+                    .accessibilityIdentifier("address-paste")
+            } else {
+                continueButton
             }
-            .buttonStyle(FatlinePrimaryButton(isWorking: joiner.checking))
-            .keyboardShortcut(.defaultAction)
-            .disabled(!joiner.canContinue)
         }
         .disabled(joiner.checking)
         .foregroundStyle(FatlineStyle.ink)
@@ -72,102 +74,39 @@ struct NetworkAddressStep: View {
         }
         .navigationBarBackButtonHidden(joiner.checking)
         // There's a keyboard on hand, so the field is ready to paste into. The step replaces or
-        // slides over the window's content, so focus waits for that to settle.
+        // slides over the window's content, so focus waits for that to settle. With Paste on offer, the
+        // field waits for a tap, so no keyboard covers Paste.
         .task {
+            clipboardHasLink = await PasteActionButton.clipboardHasLink()
+            if offersPaste { return }
             try? await Task.sleep(for: .milliseconds(150))
             fieldFocused = true
         }
+        // Back from copying the link somewhere else.
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task { clipboardHasLink = await PasteActionButton.clipboardHasLink() }
+        }
         .onChange(of: joiner.address) { joiner.error = nil }
     }
-}
 
-/// Which network this is, before anything about this device is sent. With an invite
-/// code, the network's mark and name, with its address under them; with only an address, the address
-/// alone, since nothing a network says about itself shows before it lets you in.
-struct NetworkConfirmStep: View {
-    let preview: NetworkJoiner.Preview
-    let joiner: NetworkJoiner
-
-    /// The empty tile where a network's mark goes, as in Request sent.
-    private static let tileSize: CGFloat = 64 // layout-ok: as on the join result
-    private static let markSize: CGFloat = 76 // layout-ok: the join result's mark
-
-    private var shownName: String { preview.name ?? preview.host }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            Group {
-                if preview.hasInvite { invited } else { askOnly }
-            }
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 300) // layout-ok: a readable measure for centered text
-            Spacer(minLength: 0)
-            Spacer(minLength: 0)
+    private var continueButton: some View {
+        Button(action: joiner.next) {
+            Text(joiner.checking ? "Checking…" : "Continue").frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, FatlineStyle.screenGutter)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(FatlineStyle.ink)
-        .background(FatlineStyle.paper.ignoresSafeArea())
-        .fatlineBottomAction {
-            VStack(spacing: FatlineStyle.itemGap) {
-                if let error = joiner.error {
-                    Text(error)
-                        .font(FatlineStyle.meta)
-                        .foregroundStyle(FatlineStyle.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text(preview.hasInvite ? "\(shownName) will see your Farcaster username and picture."
-                                       : "The admin will see your Farcaster username and picture.")
-                    .font(FatlineStyle.meta)
-                    .foregroundStyle(FatlineStyle.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(action: joiner.confirm) {
-                    Text(joiner.joining ? "Joining…" : preview.hasInvite ? "Join \(shownName)" : "Ask to Join")
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(FatlinePrimaryButton(isWorking: joiner.joining))
-                .keyboardShortcut(.defaultAction)
-                .disabled(joiner.joining)
-                .accessibilityIdentifier("network-join")
-            }
-            .multilineTextAlignment(.center)
-        }
-        .fatlineStepBar()
-        .navigationBarBackButtonHidden(joiner.joining)
-        .onAppear { joiner.error = nil }
+        .buttonStyle(FatlinePrimaryButton(isWorking: joiner.checking))
+        .keyboardShortcut(.defaultAction)
+        .disabled(!joiner.canContinue)
     }
 
-    private var invited: some View {
-        VStack(spacing: 0) {
-            NetworkMark(name: shownName, icon: preview.icon, size: Self.markSize)
-            Text(verbatim: shownName)
-                .font(FatlineStyle.display)
-                .tracking(-0.8)
-                .padding(.top, FatlineStyle.groupGap)
-                .accessibilityAddTraits(.isHeader)
-            // The address under the network's own name, so a network can't pass for another.
-            if preview.name != nil {
-                Text(verbatim: preview.host)
-                    .font(FatlineStyle.body)
-                    .foregroundStyle(FatlineStyle.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.5)
-                    .padding(.top, FatlineStyle.itemGap)
-            }
-        }
+    private var offersPaste: Bool {
+        clipboardHasLink && joiner.address.isEmpty && !joiner.checking
     }
 
-    private var askOnly: some View {
-        VStack(spacing: 0) {
-            NetworkEmptyTile(size: Self.tileSize)
-            Text(verbatim: preview.host)
-                .fatlineScreenTitle()
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-                .padding(.top, FatlineStyle.gutter)
-        }
+    /// What Paste brought goes in the field and on, as if typed and Continue tapped.
+    private func paste(_ text: String) {
+        joiner.address = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        joiner.next()
     }
 }
 
@@ -183,151 +122,21 @@ struct NetworkEmptyTile: View {
     }
 }
 
-/// Where joining left things: in (the network's logo, name, and size), waiting for the admin, or not
-/// approved.
-struct NetworkJoinResultStep: View {
-    let result: NetworkModel.JoinResult
-    let done: () -> Void
+/// One of a few choices, as a card with a radio mark at its trailing edge: an icon if it has one, a
+/// title, and a line under it. The one that's picked has an ink outline.
+struct FatlineChoiceCard<Icon: View>: View {
+    let title: String
+    var detail: String? = nil
+    var dimmed = false
+    let on: Bool
+    let action: () -> Void
+    @ViewBuilder var icon: () -> Icon
+
+    private static var radioSize: CGFloat { 20 } // layout-ok: a radio mark beside 16-point text, as on the canvas
+    private static var radioCenter: CGFloat { 8 } // layout-ok: the radio's center, as on the canvas
 
     var body: some View {
-        Group {
-            if result.status == .approved {
-                approved
-            } else {
-                NetworkStatusView(status: result.status, host: result.host, button: result.status == .pending ? "Done" : "OK", action: done)
-            }
-        }
-        .fatlineStepBar()
-        .navigationBarBackButtonHidden(true)
-    }
-
-    private var approved: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            VStack(spacing: 0) {
-                NetworkMark(name: result.name ?? result.host, icon: result.icon, size: 76) // layout-ok: the join result's mark
-                Text(verbatim: result.name ?? result.host)
-                    .font(FatlineStyle.display)
-                    .tracking(-0.8)
-                    .padding(.top, FatlineStyle.groupGap)
-                    .accessibilityLabel("You’re in \(result.name ?? result.host)")
-                    .accessibilityAddTraits(.isHeader)
-                // The logo, the name, and the size. The confirm step just before showed the address.
-                if let count = result.memberCount {
-                    Text(count == 1 ? "1 member" : "\(count) members")
-                        .font(FatlineStyle.body)
-                        .foregroundStyle(FatlineStyle.secondary)
-                        .padding(.top, FatlineStyle.itemGap)
-                }
-            }
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 300) // layout-ok: a readable measure for centered text
-            Spacer(minLength: 0)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, FatlineStyle.screenGutter)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(FatlineStyle.ink)
-        .background(FatlineStyle.paper.ignoresSafeArea())
-        .fatlineBottomAction {
-            Button(action: done) {
-                Text("Open \(result.name ?? result.host)").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(FatlinePrimaryButton())
-            .keyboardShortcut(.defaultAction)
-        }
-    }
-}
-
-/// Farcaster or a private network, as two cards with radio marks, then Continue. With networks
-/// already on this device, each is a card too, under Your networks, so setup is also the way back
-/// to one.
-struct NetworkSetupChoiceStep: View {
-    @Binding var choice: SetupChoice
-    /// The networks already on this device. With none, the screen is the two cards alone.
-    var networks: [NetworkMembership] = []
-    let next: () -> Void
-
-    private static let iconSize = FatlineStyle.avatarSize
-    #if os(macOS)
-    private static let radioSize: CGFloat = 18 // layout-ok: a radio mark beside 14-point text
-    private static let radioCenter: CGFloat = 6 // layout-ok: the radio's center
-    #else
-    private static let radioSize: CGFloat = 20 // layout-ok: a radio mark beside 16-point text, as on the canvas
-    private static let radioCenter: CGFloat = 8 // layout-ok: the radio's center, as on the canvas
-    #endif
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                FatlineStepHeader(title: "Get started", instruction: "You can add the other one later.")
-                VStack(spacing: FatlineStyle.itemGap) {
-                    card(.farcaster, title: "Farcaster", detail: "The people you follow") {
-                        FarcasterMark(size: Self.iconSize)
-                    }
-                    card(.network, title: "Private network", detail: "One you were invited to") { emptyMark }
-                }
-                .padding(.top, 20) // layout-ok: the setup steps' title-to-field gap
-                if !networks.isEmpty {
-                    Text("Your networks")
-                        .font(FatlineStyle.metaStrong)
-                        .foregroundStyle(FatlineStyle.secondary)
-                        .accessibilityAddTraits(.isHeader)
-                        .padding(.top, FatlineStyle.sectionGap)
-                    VStack(spacing: FatlineStyle.itemGap) {
-                        ForEach(networks) { membership in
-                            existing(membership)
-                        }
-                    }
-                    .padding(.top, FatlineStyle.itemGap)
-                }
-            }
-            .padding(.bottom, FatlineStyle.gutter)
-            .padding(.horizontal, FatlineStyle.screenGutter)
-            .padding(.top, FatlineStyle.screenTop)
-            .frame(maxWidth: FatlineStyle.columnMaxWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
-        }
-        .fatlineBottomAction {
-            Button(action: next) {
-                Text("Continue").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(FatlinePrimaryButton())
-            .keyboardShortcut(.defaultAction)
-            .accessibilityIdentifier("setup-continue")
-        }
-        .foregroundStyle(FatlineStyle.ink)
-        .background(FatlineStyle.paper.ignoresSafeArea())
-        .fatlineStepBar()
-    }
-
-    /// A dashed tile where a mark would be: a network not added yet, or one that hasn't let you in.
-    private var emptyMark: some View {
-        RoundedRectangle(cornerRadius: Self.iconSize * FatlineStyle.markRadiusRatio, style: .continuous)
-            .strokeBorder(FatlineStyle.outline, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-            .frame(width: Self.iconSize, height: Self.iconSize)
-            .accessibilityHidden(true)
-    }
-
-    /// A network already on this device: its mark, its name, and its address under a name of its own,
-    /// so a network can't pass for another. Nothing a network says about itself shows before it lets
-    /// you in, so one that hasn't is its address, dimmed, and where the request stands.
-    @ViewBuilder private func existing(_ membership: NetworkMembership) -> some View {
-        if membership.status == .approved {
-            card(.existing(membership.host), title: membership.title, detail: membership.name == nil ? nil : membership.host) {
-                NetworkMark(name: membership.title, icon: membership.icon, size: Self.iconSize)
-            }
-        } else {
-            card(.existing(membership.host), title: membership.host,
-                 detail: membership.standing, dimmed: true) { emptyMark }
-        }
-    }
-
-    private func card<Icon: View>(
-        _ option: SetupChoice, title: String, detail: String?, dimmed: Bool = false, @ViewBuilder icon: () -> Icon
-    ) -> some View {
-        let on = choice == option
-        return Button { choice = option } label: {
+        Button(action: action) {
             HStack(spacing: FatlineStyle.groupGap) {
                 icon()
                 VStack(alignment: .leading, spacing: 0) {
@@ -369,15 +178,17 @@ struct NetworkSetupChoiceStep: View {
     }
 }
 
+extension FatlineChoiceCard where Icon == EmptyView {
+    init(title: String, detail: String? = nil, on: Bool, action: @escaping () -> Void) {
+        self.init(title: title, detail: detail, on: on, action: action, icon: { EmptyView() })
+    }
+}
+
 private extension View {
     /// iPhone's keyboard for an address: no capitals, the URL layout, and Continue on its return key.
     func addressKeyboard() -> some View {
-        #if os(iOS)
         textInputAutocapitalization(.never)
             .keyboardType(.URL)
             .submitLabel(.continue)
-        #else
-        self
-        #endif
     }
 }

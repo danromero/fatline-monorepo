@@ -13,12 +13,20 @@
             </array>
         </dict>
     </array>
-    <key>FatlineDefaultServer</key>
-    <string>$(FATLINE_DEFAULT_SERVER)</string>
     <key>FatlineBuildFeed</key>
     <string>$(FATLINE_BUILD_FEED)</string>
+    <key>FatlineUpdatesFeed</key>
+    <string>$(FATLINE_UPDATES_FEED)</string>
+    <key>FatlineNoticeFeed</key>
+    <string>$(FATLINE_NOTICE_FEED)</string>
     <key>FatlineAppGroup</key>
     <string>$(FATLINE_APP_GROUP)</string>
+    <key>NSUserActivityTypes</key>
+    <array>
+        <string>INSendMessageIntent</string>
+    </array>
+    <key>NSCameraUsageDescription</key>
+    <string>In-app camera for stories.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>Fatline saves a picture to your library when you choose Save Image.</string>
     <key>ITSAppUsesNonExemptEncryption</key>

@@ -2,32 +2,37 @@
   "name": "fatline-network",
   "version": "0.0.0",
   "private": true,
-  "description": "The server for private Fatline networks, and a scripted client that signs what the apps will send.",
+  "description": "The server for private Fatline networks, its web app, and a scripted client that signs what the apps will send.",
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
     "demo": "node client/demo.ts",
     "demo:phone": "node client/phone-demo.ts",
-    "real": "node client/real.ts",
-    "test": "node --test \"test/*.test.ts\"",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p src/server",
-    "client": "node client/cli.ts"
+    "demo:web": "npm run build:web && node client/web-demo.ts",
+    "test": "npm run build:web && node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p src/server && tsc --noEmit -p web && tsc --noEmit -p test/tsconfig.worker.json",
+    "client": "node client/cli.ts",
+    "build:web": "vite build web",
+    "size": "node web/size.ts",
+    "speed": "node web/speed.ts"
   },
   "dependencies": {
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
-    "viem": "2.57.16"
+    "preact": "11.2.0",
+    "qrcode-generator": "2.0.4"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261103.1",
     "@farcaster/core": "0.21.0",
     "@types/node": "22.20.5",
+    "jsqr": "1.4.0",
+    "playwright-core": "1.65.1",
     "typescript": "7.0.2",
+    "vite": "8.3.8",
     "wrangler": "4.156.1"
   }
 }

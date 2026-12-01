@@ -60,6 +60,11 @@ export class FakeRelay {
     return this.calls.shift()!;
   }
 
+  /** Every call so far, taken off the list, for a test that counts over many events. */
+  taken(): Sent[][] {
+    return this.calls.splice(0);
+  }
+
   /** Nothing reaches the relay for a moment. */
   async quiet() {
     await new Promise((resolve) => setTimeout(resolve, 500));

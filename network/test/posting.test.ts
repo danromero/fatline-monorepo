@@ -5,7 +5,7 @@ import { Ed25519Key } from "../client/keys.ts";
 import type { Post } from "../src/protocol/api.ts";
 import { imageURL, makePost, MessageType, signMessage } from "../src/protocol/messages.ts";
 import { Protobuf } from "../src/protocol/protobuf.ts";
-import { alice, bob, carol, castBody, dave, findPost, handles, now, rejects, useCabin } from "./fixtures.ts";
+import { alice, bob, carol, castBody, findPost, handles, now, rejects, useCabin } from "./fixtures.ts";
 
 /** Posting, replying, quoting, liking, and deleting. Against the real Worker on a local D1, with a network of this file's own. */
 
@@ -80,16 +80,41 @@ describe("posting", () => {
     assert.equal((await as(bob).feed()).posts.filter((post) => post.hash === message.hash).length, 1);
   });
 
-  test("replies go only on posts, not on replies", async () => {
-    await rejects(as(alice).reply({ fid: carol.fid, hash: reply }, { text: "Nested" }), 400, /not on other replies/);
+  test("a reply can answer a reply: the post brings its whole conversation, and each reply knows its root", async () => {
+    const post = await as(bob).post({ text: "Nesting: a post" });
+    const first = await as(carol).reply({ fid: bob.fid, hash: post }, { text: "Nesting: a reply" });
+    const nested = await as(alice).reply({ fid: carol.fid, hash: first }, { text: "Nesting: a reply to it" });
+    // Both went in the same second, so they can come in either order.
+    const whole = await as(bob).thread(post);
+    assert.deepEqual(whole.replies.map((item) => [item.hash, item.parent, item.parentFid, item.root]).sort(), [[first, post, bob.fid, post], [nested, first, carol.fid, post]].sort());
+    assert.deepEqual([whole.post.replies, whole.post.root], [1, null], "a post counts the replies to it, not to them");
+    const under = await as(bob).thread(first);
+    assert.deepEqual([under.post.replies, under.replies.map((item) => item.hash)], [1, [nested]], "a reply brings the replies to it");
+    const heard = (await as(carol).activity()).items.find((item) => item.post.hash === nested);
+    assert.deepEqual([heard?.kind, heard?.parent?.hash], ["reply", first], "the reply's author hears of it");
+  });
+
+  test("a reply with replies leaves a placeholder, which goes with its last reply, and so does the post above", async () => {
+    const post = await as(bob).post({ text: "Placeholders: a post" });
+    const middle = await as(carol).reply({ fid: bob.fid, hash: post }, { text: "Placeholders: the middle" });
+    const last = await as(alice).reply({ fid: carol.fid, hash: middle }, { text: "Placeholders: under it" });
+    await as(carol).remove(middle);
+    const left = (await as(bob).thread(post)).replies.map((item) => [item.hash, item.deleted, item.text]).sort();
+    assert.deepEqual(left, [[middle, true, ""], [last, false, "Placeholders: under it"]].sort());
+    await as(bob).remove(post);
+    assert.equal((await as(bob).thread(post)).post.deleted, true);
+    await as(alice).remove(last);
+    await rejects(as(bob).thread(post), 404);
+    await rejects(as(bob).thread(middle), 404);
   });
 
   test("only members can be mentioned, and only images on this network can be attached", async () => {
-    await rejects(as(bob).post({ text: "Hi @dave", handles: new Map([["dave", dave.fid]]) }), 400, /members/);
+    // dave isn't a member of the Cabin; 999 is nobody's number here.
+    await rejects(as(bob).post({ text: "Hi @dave", handles: new Map([["dave", 999]]) }), 400, /members/);
     await rejects(as(bob).post({ text: "Look", embeds: [{ url: imageURL(fixture.network.host, "nothere") }] }), 400, /image/);
   });
 
-  test("the server holds the 280-character and 2-attachment limits itself", async () => {
+  test("the server holds the 280-character, 10-picture, and 2-link limits itself", async () => {
     const key = as(bob).membership.networkKey;
     await rejects(as(bob).submit(await signMessage(MessageType.castAdd, castBody("a".repeat(281)), bob.fid, key)), 400, /280/);
     assert.ok(await as(bob).submit(await signMessage(MessageType.castAdd, castBody("👍🏽".repeat(100) + "a".repeat(180)), bob.fid, key)));
@@ -100,7 +125,26 @@ describe("posting", () => {
         body.bytes(6, embed.data);
       }
     });
-    await rejects(as(bob).submit(await signMessage(MessageType.castAdd, threeLinks, bob.fid, key)), 400, /2 attachments/);
+    await rejects(as(bob).submit(await signMessage(MessageType.castAdd, threeLinks, bob.fid, key)), 400, /2 links/);
+    // Counted before any picture is looked up, so these needn't exist.
+    const withEmbeds = (pictures: number, links: number) => castBody("x", (body) => {
+      for (let index = 0; index < pictures + links; index++) {
+        const embed = new Protobuf();
+        embed.string(1, index < pictures ? imageURL(fixture.network.host, `p${index}`) : `https://example.com/${index}`);
+        body.bytes(6, embed.data);
+      }
+    });
+    await rejects(as(bob).submit(await signMessage(MessageType.castAdd, withEmbeds(11, 0), bob.fid, key)), 400, /10 pictures/);
+    await rejects(as(bob).submit(await signMessage(MessageType.castAdd, withEmbeds(10, 3), bob.fid, key)), 400, /10 pictures and 2 links/);
+    // The same link on another host isn't a picture.
+    const elsewhere = castBody("x", (body) => {
+      for (let index = 0; index < 3; index++) {
+        const embed = new Protobuf();
+        embed.string(1, imageURL("elsewhere.example", `p${index}`));
+        body.bytes(6, embed.data);
+      }
+    });
+    await rejects(as(bob).submit(await signMessage(MessageType.castAdd, elsewhere, bob.fid, key)), 400, /2 links/);
   });
 
   test("messages for someone else, from an unknown key, or out of time are refused", async () => {

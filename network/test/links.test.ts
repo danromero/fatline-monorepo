@@ -12,7 +12,7 @@ const PATH = "/.well-known/apple-app-site-association";
 
 const fixture = useNetwork({ APPLE_APP_ID: ` ${APP}, ${DEV} ,abcde12345.com.example.lower` });
 
-const fileFor = (appIDs: string[]) => ({ applinks: { details: [{ appIDs, components: [{ "/": "/p/*", comment: "A post's link." }] }] } });
+const fileFor = (appIDs: string[]) => ({ applinks: { details: [{ appIDs, components: [{ "/": "/p/*", comment: "A post's link." }, { "/": "/i/*", comment: "An invite's link." }] }] } });
 
 describe("APPLE_APP_ID", () => {
   test("takes App IDs separated by commas, once each", () => {

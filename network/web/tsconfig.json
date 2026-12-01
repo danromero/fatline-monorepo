@@ -1,0 +1,22 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
+    "jsx": "react-jsx",
+    "jsxImportSource": "preact"
+  },
+  // The root config leaves these tests out, for their DOM types; this one checks them.
+  "exclude": [],
+  "include": [
+    "src",
+    "../test/web-lib.test.ts",
+    "../test/web-accounts.test.ts"
+  ]
+}

@@ -1,61 +1,45 @@
 # Fatline
 
-A small Farcaster client for Mac, iPhone, and Chrome, and a reference for building one. It reads the people you follow, posts, and deletes. Each app builds its feed and signs every message on your own device. The Mac and iPhone apps also join private networks: small social networks on a server of your own, for people you know on Farcaster.
+A private network in a box: a small social network on a server of your own, for people you know. Everyone in one can read everyone else, and nobody outside can read anything. It's invite only, and each network has its own usernames and sign-ins, so nothing depends on fatline.tech.
 
-Fatline has no built-in server or API key. You choose how it connects.
+There's an iPhone app, and a web app that each network serves itself.
 
 ## What's here
 
 | Folder | What it is | Get it |
 | --- | --- | --- |
-| [`apple`](apple) | The Mac and iPhone apps, in one Xcode project that shares most of its code | [Download for Mac](https://github.com/danromero/fatline-monorepo/releases/latest/download/Fatline.dmg) or [join the iPhone beta on TestFlight](https://testflight.apple.com/join/SnTSSbrE) |
-| [`chrome`](chrome) | A Chrome extension that puts Fatline in x.com's sidebar | [Build it and load it](chrome/README.md#run-it-locally) |
-| [`server`](server) | A Cloudflare Worker that forwards Fatline's reads and posts to your own Neynar account | [Deploy it](server/README.md) |
-| [`network`](network) | A private network's server, a Cloudflare Worker on D1 and R2 | [Try it locally](network/README.md#try-it), or [deploy it](network/SETUP.md) |
-| [`docs`](docs) | What a server has to answer to hand out codes ([SERVER.md](docs/SERVER.md)), and what a network server answers ([NETWORK.md](docs/NETWORK.md)) | |
-| [`recovery`](recovery) | The offline signing helper that turns a recovery phrase into a new posting key, shared by the apps and the extension | |
+| [`apple`](apple) | The iPhone app | [Join the beta on TestFlight](https://testflight.apple.com/join/SnTSSbrE) |
+| [`network`](network) | A network's server, a Cloudflare Worker on D1 and R2, and the web app it serves | [Try it locally](network/README.md#try-it), or [deploy it](network/SETUP.md) |
+| [`docs`](docs) | What a network server answers ([NETWORK.md](docs/NETWORK.md)), and how its feed groups replies ([FEED-THREADING.md](docs/FEED-THREADING.md)) | |
 
-## Left out on purpose
+## How it works
 
-Fatline is an opinionated client. On Farcaster, these aren't in it, and there are no plans to add them:
+- **Getting in:** the admin sends an invite link. Open it, pick a username, and save a passkey. That's the whole account: a username, and a key on your device. The network keeps no email, phone number, or password.
+- **A new phone or browser:** your passkey lets it in, or a device that's signed in approves it. Lost everything? The admin sends a welcome-back link, good once.
+- **Posts** have replies, likes, mentions, quotes, pictures and stories. They stay on the network, and each network says how long it keeps them.
+- **Pictures:** upload your own, or keep the one made from your username.
+- **Notifications,** on iPhone: new posts, replies, mentions, and for the admin, reports. Each note is sealed for one device with a key that device made, and passes through Fatline's relay at push.fatline.tech, which can't read it; the iPhone writes the words. The [Notifications section](docs/NETWORK.md#notifications) of the spec has the details.
 
-- Replies
-- Reactions
-- Notifications
-- Profiles
-- Follow and unfollow
-- Interacting with people you don't already follow
-
-If you want any of that, use another client or fork this one. Private networks are the exception: everyone in one knows each other, so posts there have replies and likes, and the iPhone app has notifications for them.
-
-## Connecting
-
-Setup asks for a Neynar key, with buttons to use a code or a custom server instead. Settings has the same three on one screen.
-
-| Option | What you need | Who pays for reads |
-| --- | --- | --- |
-| Neynar key | A key from [dev.neynar.com](https://dev.neynar.com) | Your Neynar account |
-| Code | A code written as `code@server.example` | Whoever issued it |
-| Advanced | An HTTPS server that answers Neynar's feed routes and Snapchain's | Whoever runs it |
-
-Anyone can run either kind of server. To set up a custom server, give a coding agent [this guide](https://fatline.tech/custom-server.md), or deploy [`server`](server) yourself. [docs/SERVER.md](docs/SERVER.md) describes what an invite server has to answer.
-
-## Private networks
-
-A network is a small private social network on one server: everyone in it can read everyone else, and nobody outside can read anything. People join with their Farcaster account, and the admin decides who gets in, by invite code, by request, or because the admin follows them on Farcaster. Posts, replies, and likes stay on the network and never reach Farcaster. In the Mac and iPhone apps, Add Network takes a network's address or an invite code.
-
-Joining asks for your recovery phrase once per device, to approve a key for that device, and the network checks with Farcaster's ID registry that the phrase owns your FID. Whoever runs a network's server can read everything posted there. On iPhone, a network can send notifications: new posts, replies, mentions, and for its admin, join requests and reports. Each note is sealed for one device with a key that device made, and passes through Fatline's relay at push.fatline.tech, which can't read it; the iPhone writes the words. The [Notifications section](docs/NETWORK.md#notifications) of the spec has the details. [docs/NETWORK.md](docs/NETWORK.md) is the spec, written so anyone can build a client or a server against it, and [`network`](network) is a server that follows it. To set up your own, give a coding agent [this guide](network/SETUP.md).
+[docs/NETWORK.md](docs/NETWORK.md) is the spec, written so anyone can build a client or a server against it, and [`network`](network) is a server that follows it. To set up your own, give a coding agent [this guide](network/SETUP.md).
 
 ## Your keys
 
-You sign in with your Farcaster recovery phrase. It's used once to authorize a new posting key and isn't saved. On Mac and iPhone the posting key stays in that device's Keychain, along with your connection. In Chrome it's a key JavaScript can't export, kept in the extension's own storage, which [the extension's README](chrome/README.md#your-keys) explains. Signing out deletes the key and asks the network to remove it, and a key the network keeps anyway stops working 30 days after its last use.
+Each device makes its own key for each network, and signs every post with it. On iPhone the key stays in that device's Keychain; in a browser, it's a key the page can use but not read, kept in that site's storage. A passkey only lets a new device in; it never signs a post.
 
-The server you connect to sees what you read and post, but never your phrase or posting key. Profile pictures and images in casts load straight from wherever they're hosted, so those sites can see your IP address.
+## What a network can do
 
-Fatline doesn't verify the signatures on what a server sends, so use one you trust. A dishonest server could show false posts or names, or show you a post with another post's ID so that deleting it removes the wrong one of your own casts. It can't post as you or change what you write.
+Whoever runs a network's server can read everything posted there, and decides who gets in.
+
+The iPhone app checks every post's signature, and that the key that signed it was approved for that network by a device the network let in. Past that, it takes the network's word: a dishonest server could let in a device under a member's name and post as them, and the app can't tell those posts apart from real ones. Signatures don't cover link previews, the bytes of pictures, counts, likes, or usernames. [What the admin can and can't do](docs/NETWORK.md#what-the-admin-can-and-cant-do) has the details.
+
+The app reads link previews itself, so the network fetches nothing, and the sites a link points to see your IP address.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
+## Farcaster and the Mac
+
+Fatline started as a Farcaster client for Mac, iPhone and Chrome. That client lives on as [Tethys](https://github.com/danromero/tethys), as source code with a guide for building it with an agent. Networks that began with Farcaster accounts [leave Farcaster](docs/NETWORK.md#leaving-farcaster) on December 6, 2026: their members keep their names, pictures and posts. Fatline for Mac has ended; 0.4.1 is its last release, and a network's web app takes its place.
+
 ## License
 
-MIT. Inter, BLAKE3, and the libraries in the recovery helper keep their own licenses, which are included next to them.
+MIT. Inter and BLAKE3 keep their own licenses, which are included next to them.

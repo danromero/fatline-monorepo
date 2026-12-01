@@ -23,7 +23,8 @@ export function insecure(request: Request): Response | null {
 
 /** Adds Strict-Transport-Security to an answer sent over HTTPS. */
 export function secured(request: Request, response: Response): Response {
-  if (new URL(request.url).protocol !== "https:") return response;
+  // A WebSocket's answer can't be copied, and a socket needs no HSTS.
+  if (new URL(request.url).protocol !== "https:" || response.status === 101) return response;
   const answer = new Response(response.body, response);
   answer.headers.set("strict-transport-security", HSTS);
   return answer;

@@ -1,18 +1,16 @@
+import { INVITE_CODE } from "../protocol/approvals.ts";
 import { deletionStatements, removalStatements, signOutStatements } from "./deletion.ts";
 import type { Context, Viewer } from "./env.ts";
 import { badRequest, booleanField, choiceField, field, HttpError, json, noContent, problem, readJSON, TEXT, textField } from "./http.ts";
-import { pullFollows } from "./follows.ts";
-import { addMember } from "./join.ts";
+import { networkOrigin } from "../protocol/approvals.ts";
 import { collect } from "./media.ts";
-import { notifyApproved } from "./push.ts";
-import { logStatement, memberRow, setSetting, settings } from "./store.ts";
+import { logStatement, memberRow, SCREENSHOTS, setSetting, settings } from "./store.ts";
 
 /**
  * What the admin can do, as JSON. The admin pages in Phase 3 use the same operations. Every change
  * is written to the admin log.
  */
 
-const CODE = /^[A-Za-z0-9\-._~]{1,128}$/;
 /** A code the admin types is at least this long, so it can't be guessed in a few tries. Made-up codes are 10. */
 const MIN_CHOSEN_CODE = 8;
 
@@ -24,35 +22,6 @@ function fidFrom(text: string) {
 
 export function requireAdmin(viewer: Viewer) {
   if (viewer.role !== "admin") throw new HttpError(403, "Only the admin can do that.");
-}
-
-/** GET /admin/requests. */
-export async function requests(context: Context) {
-  const rows = await context.db
-    .prepare("SELECT fid, username, requested, status FROM join_requests ORDER BY requested")
-    .all<{ fid: number; username: string | null; requested: number; status: string }>();
-  return json({ requests: rows.results });
-}
-
-/** POST /admin/requests/{fid}/approve. */
-export async function approve(context: Context, viewer: Viewer, fidText: string) {
-  const fid = fidFrom(fidText);
-  const request = await context.db.prepare("SELECT custody, avatar FROM join_requests WHERE fid = ?").bind(fid)
-    .first<{ custody: string; avatar: string | null }>();
-  if (!request) throw problem("no-request");
-  // The owner the request last read, which the hourly job checks again first.
-  await addMember(context, fid, request.custody, 0, request.avatar, "member", [logStatement(context, viewer.fid, "approved", { fid })]);
-  notifyApproved(context, fid);
-  return noContent();
-}
-
-/** POST /admin/requests/{fid}/refuse. */
-export async function refuse(context: Context, viewer: Viewer, fidText: string) {
-  const fid = fidFrom(fidText);
-  const changed = await context.db.prepare("UPDATE join_requests SET status = 'refused' WHERE fid = ?").bind(fid).run();
-  if (changed.meta.changes === 0) throw problem("no-request");
-  await logStatement(context, viewer.fid, "refused", { fid }).run();
-  return noContent();
 }
 
 /** POST /admin/members/{fid}/remove. Removing someone also blocks them until the admin unblocks them. */
@@ -71,17 +40,47 @@ export async function remove(context: Context, viewer: Viewer, fidText: string) 
 
 /**
  * POST /admin/members/{fid}/sign-out. Signs someone out on every device, for a lost or stolen one.
- * Their posts stay and they aren't blocked, so they can sign in again with their recovery phrase.
+ * Their posts stay and they aren't blocked: a welcome-back link from the admin lets them in again.
  */
 export async function signOut(context: Context, viewer: Viewer, fidText: string) {
   const fid = fidFrom(fidText);
   const member = await memberRow(context, fid);
   if (!member) throw problem("no-member");
+  // The admin has no phrase to come back with, and nobody else can make them a link: signing themselves
+  // out is done with one in hand (welcomeback.ts, `signOut`).
+  if (fid === context.adminFid) {
+    throw problem("admin-needs-link");
+  }
   await context.db.batch([
     ...signOutStatements(context, fid),
     logStatement(context, viewer.fid, "signed out", { fid, username: member.username }),
   ]);
   return noContent();
+}
+
+/**
+ * The admin pages' Delete All Posts: every post and reply, with their likes, mentions, and reports, and
+ * by triggers their pictures and links. Members, invites, and settings stay. `confirm` has to be the
+ * network's name. Each hash is kept in removed, so the same signed bytes can't put a post back while
+ * its time is still accepted. Answers how many posts and replies went.
+ */
+export async function deleteAllPosts(context: Context, viewer: Viewer, confirm: string) {
+  const { name } = await settings(context);
+  if (confirm.trim().toLowerCase() !== name.trim().toLowerCase()) throw problem("confirm-name");
+  const db = context.db;
+  const count = (await db.prepare("SELECT COUNT(*) AS n FROM posts WHERE deleted IS NULL").first<{ n: number }>())?.n ?? 0;
+  await db.batch([
+    db.prepare("INSERT INTO removed (hash, fid, removed) SELECT hash, fid, ? FROM posts WHERE deleted IS NULL ON CONFLICT (hash) DO NOTHING").bind(context.now),
+    db.prepare("DELETE FROM likes"),
+    db.prepare("DELETE FROM mentions"),
+    db.prepare("DELETE FROM quotes"),
+    db.prepare("DELETE FROM reports"),
+    db.prepare("DELETE FROM posts"),
+    logStatement(context, viewer.fid, "deleted every post", { posts: count }),
+  ]);
+  // The pictures nothing uses now, 200 at a time; the hourly job takes the rest.
+  await collect(context);
+  return count;
 }
 
 /** POST /admin/posts/{hash}/delete. Deletes one post or reply, as its author deleting it would: a post with replies leaves a placeholder. */
@@ -103,7 +102,7 @@ export async function blocks(context: Context) {
   return json({ blocks: rows.results });
 }
 
-/** DELETE /admin/blocks/{fid}. They can ask to join again. */
+/** DELETE /admin/blocks/{fid}. An invite lets them in again. */
 export async function unblock(context: Context, viewer: Viewer, fidText: string) {
   const fid = fidFrom(fidText);
   await context.db.batch([
@@ -120,16 +119,37 @@ export interface InviteRow {
   created: number;
   used: number;
   revoked: number | null;
+  /** Who it's for, as a name only the admin sees. */
+  note: string | null;
+  /**
+   * The only Farcaster account it let in, and its username when the invite was made, for one made before
+   * the network left Farcaster. Such an invite opens nothing now (accounts.ts).
+   */
+  for_fid: number | null;
+  for_username: string | null;
+  /** Whoever used it last. */
+  used_by: number | null;
+  /** Their username, from the members, when they're still one. */
+  used_by_username?: string | null;
 }
 
-const inviteJSON = (row: InviteRow) => ({
+/** Every invite, newest first, with who used each one last. */
+export const INVITES_SQL = `SELECT i.*, m.username AS used_by_username FROM invites i LEFT JOIN members m ON m.fid = i.used_by
+  ORDER BY i.created DESC`;
+
+/** An invite's link: it opens the app where the app knows this address, and the invite page anywhere else. */
+export const inviteLink = (context: Context, code: string) => `${networkOrigin(context.host)}/i/${encodeURIComponent(code)}`;
+
+const inviteJSON = (context: Context, row: InviteRow) => ({
   code: row.code, usesLeft: row.uses_left, expires: row.expires, created: row.created, used: row.used, revoked: row.revoked,
+  note: row.note, forFid: row.for_fid, forUsername: row.for_username, usedBy: row.used_by, usedByUsername: row.used_by_username ?? null,
+  link: inviteLink(context, row.code),
 });
 
 /** GET /admin/invites. */
 export async function invites(context: Context) {
-  const rows = await context.db.prepare("SELECT * FROM invites ORDER BY created DESC").all<InviteRow>();
-  return json({ invites: rows.results.map(inviteJSON) });
+  const rows = await context.db.prepare(INVITES_SQL).all<InviteRow>();
+  return json({ invites: rows.results.map((row) => inviteJSON(context, row)) });
 }
 
 /** A code that's easy to read aloud: no 0, O, 1, I, or L. */
@@ -138,26 +158,36 @@ function newCode() {
   return Array.from(crypto.getRandomValues(new Uint8Array(10)), (byte) => alphabet[byte % alphabet.length]).join("");
 }
 
-/** POST /admin/invites: `{ code?, uses?, expires? }`. One use and no expiry unless given. `uses: null` is unlimited. */
+/**
+ * POST /admin/invites: `{ code?, uses?, expires?, note? }`. One use and no expiry unless given.
+ * `uses: null` is unlimited. `note` says who it's for, for the admin's eyes. `for`, which locked an
+ * invite to one Farcaster account, is refused: an invite is for whoever has it.
+ */
 export async function createInvite(context: Context, viewer: Viewer, request: Request) {
   const body = await readJSON(request);
   const code = field.optionalString(body, "code", 128);
   const uses = body.uses === null ? null : body.uses === undefined ? 1 : field.integer(body, "uses");
   const expires = body.expires === undefined || body.expires === null ? null : field.integer(body, "expires");
-  return json(inviteJSON(await makeInvite(context, viewer, { code, uses, expires })), 201);
+  const note = field.text(body, "note", TEXT.inviteNote);
+  if (field.optionalString(body, "for", 64)?.trim()) throw problem("invite-for-gone");
+  return json(inviteJSON(context, await makeInvite(context, viewer, { code, uses, expires, note })), 201);
 }
 
 /** Makes an invite code. The admin pages and the JSON route both use this. */
-export async function makeInvite(context: Context, viewer: Viewer, options: { code?: string; uses: number | null; expires: number | null }) {
+export async function makeInvite(
+  context: Context, viewer: Viewer, options: { code?: string; uses: number | null; expires: number | null; note?: string },
+) {
   const chosen = options.code?.trim();
   const code = chosen || newCode();
   const { uses, expires } = options;
-  if (!CODE.test(code) || (chosen && chosen.length < MIN_CHOSEN_CODE)) throw badRequest("A code is 8 to 128 characters from A-Z a-z 0-9 - . _ ~");
+  if (!INVITE_CODE.test(code) || (chosen && chosen.length < MIN_CHOSEN_CODE)) throw badRequest("A code is 8 to 128 characters from A-Z a-z 0-9 - . _ ~");
   if (uses !== null && uses < 1) throw badRequest("uses should be at least 1, or null for unlimited.");
   if (expires !== null && expires <= context.now) throw badRequest("expires should be in the future.");
+  const note = options.note?.trim() || null;
   const added = await context.db
-    .prepare("INSERT INTO invites (code, uses_left, expires, created, created_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT (code) DO NOTHING")
-    .bind(code, uses, expires, context.now, viewer.fid)
+    .prepare(`INSERT INTO invites (code, uses_left, expires, created, created_by, note) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (code) DO NOTHING`)
+    .bind(code, uses, expires, context.now, viewer.fid, note)
     .run();
   if (added.meta.changes === 0) throw problem("code-exists");
   await logStatement(context, viewer.fid, "made invite code", { code, uses, expires }).run();
@@ -177,28 +207,34 @@ export async function getSettings(context: Context) {
   return json(await settings(context));
 }
 
-/** PATCH /admin/settings: `{ name?, retention?, admitFollows? }`. */
+/**
+ * PATCH /admin/settings: `{ name?, retention?, feedback?, screenshots?, passkeyNudge? }`. `admitFollows`
+ * and `leavesFarcaster`, from before the network left Farcaster, are ignored.
+ */
 export async function updateSettings(context: Context, viewer: Viewer, request: Request) {
   const body = await readJSON(request);
-  await changeSettings(context, viewer, { name: body.name, retention: body.retention, admitFollows: body.admitFollows });
+  await changeSettings(context, viewer, { name: body.name, retention: body.retention, feedback: body.feedback, screenshots: body.screenshots, passkeyNudge: body.passkeyNudge });
   return json(await settings(context));
 }
 
-/** Changes the network's name, retention, or who gets in without waiting. The admin pages and the JSON route both use this. */
-export async function changeSettings(context: Context, viewer: Viewer, change: { name?: unknown; retention?: unknown; admitFollows?: unknown }) {
+/** Changes the network's name, retention, feedback, screenshots, or the passkey prompt. The admin pages and the JSON route both use this. */
+export async function changeSettings(context: Context, viewer: Viewer, change: { name?: unknown; retention?: unknown; feedback?: unknown; screenshots?: unknown; passkeyNudge?: unknown }) {
   const name = textField(change.name, "name", TEXT.networkName)?.trim();
-  const retention = choiceField(change.retention, "retention", ["30 days", "forever"] as const);
-  const admitFollows = booleanField(change.admitFollows, "admitFollows");
+  const retention = choiceField(change.retention, "retention", ["14 days", "30 days", "forever"] as const);
+  const feedback = booleanField(change.feedback, "feedback");
+  const screenshots = choiceField(change.screenshots, "screenshots", SCREENSHOTS);
+  // Turning it on stamps the time, which apps show the prompt once for; saving it on again keeps that
+  // time, so nobody is asked twice for one turning-on.
+  const passkeyNudge = booleanField(change.passkeyNudge, "passkeyNudge");
+  const nudged = passkeyNudge === undefined ? undefined : (await settings(context)).passkeyNudge;
   const statements = [];
+  if (passkeyNudge === true && nudged === null) statements.push(setSetting(context, "passkey_nudge", String(context.now)));
+  if (passkeyNudge === false && nudged !== null) statements.push(setSetting(context, "passkey_nudge", "off"));
   if (name !== undefined) statements.push(setSetting(context, "name", name));
   if (retention !== undefined) statements.push(setSetting(context, "retention", retention));
-  if (admitFollows !== undefined) statements.push(setSetting(context, "admit_follows", admitFollows ? "on" : "off"));
-  if (statements.length) await context.db.batch([...statements, logStatement(context, viewer.fid, "changed settings", { name, retention, admitFollows })]);
-}
-
-/** POST /admin/follows/pull. Takes the admin's follows from the hub once, for joins to check against. */
-export async function pull(context: Context, viewer: Viewer) {
-  return json(await pullFollows(context, viewer));
+  if (feedback !== undefined) statements.push(setSetting(context, "feedback", feedback ? "on" : "off"));
+  if (screenshots !== undefined) statements.push(setSetting(context, "screenshots", screenshots));
+  if (statements.length) await context.db.batch([...statements, logStatement(context, viewer.fid, "changed settings", { name, retention, feedback, screenshots, passkeyNudge })]);
 }
 
 /** GET /admin/reports. */

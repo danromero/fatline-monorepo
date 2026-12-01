@@ -38,19 +38,6 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: current), future)
     }
 
-    func testLegacyDraftOnlyMovesToTheFirstAccount() throws {
-        let folder = try temporaryFolder()
-        let legacy = DraftStore(directory: folder)
-        let first = DraftStore(directory: folder.appending(path: "Accounts/1"))
-        let second = DraftStore(directory: folder.appending(path: "Accounts/2"))
-        try legacy.save("First account draft")
-        try first.adoptLegacy(from: legacy)
-        XCTAssertEqual(try first.load(), "First account draft")
-        try legacy.save("Residual legacy draft")
-        try second.adoptLegacy(from: legacy)
-        XCTAssertEqual(try second.load(), "")
-    }
-
     func testEachNetworkKeepsItsOwnDraft() throws {
         let folder = try temporaryFolder()
         let cabin = NetworkDrafts.store(for: "cabin.example", in: folder)

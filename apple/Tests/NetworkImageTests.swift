@@ -53,6 +53,28 @@ final class NetworkImageTests: XCTestCase {
         XCTAssertEqual(frames(image.data), 3)
     }
 
+    func testAMovingGIFOverItsLimitKeepsOnlyItsFirstFrame() throws {
+        let gif = picture(width: 40, height: 40, type: .gif, frames: 3)
+        let still = try XCTUnwrap(NetworkImage(data: gif, movingLimit: gif.count - 1))
+        XCTAssertEqual(still.type, "image/jpeg")
+        XCTAssertEqual(frames(still.data), 1)
+        XCTAssertEqual(try XCTUnwrap(NetworkImage(data: gif, movingLimit: gif.count)).type, "image/gif")
+    }
+
+    func testOnlyALargeMovingGIFIsTooLargeForAProfile() throws {
+        XCTAssertTrue(try XCTUnwrap(NetworkImage(data: picture(width: 40, height: 40, type: .gif, frames: 3))).fitsProfile)
+        XCTAssertTrue(try XCTUnwrap(NetworkImage(data: picture(width: 4000, height: 3000, type: .jpeg))).fitsProfile)
+        // Frames of noise, which a GIF can't squeeze, to pass 1 MB.
+        var bytes = [UInt8](picture(width: 40, height: 40, type: .gif, frames: 2))
+        XCTAssertEqual(bytes.removeLast(), 0x3B)
+        let frame: [UInt8] = [0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0]
+        for _ in 0..<(NetworkImage.maxAvatarGIFBytes / frame.count + 1) { bytes += frame }
+        bytes.append(0x3B)
+        let large = try XCTUnwrap(NetworkImage(data: Data(bytes)))
+        XCTAssertEqual(large.type, "image/gif")
+        XCTAssertFalse(large.fitsProfile)
+    }
+
     private func frames(_ data: Data) -> Int {
         CGImageSourceCreateWithData(data as CFData, nil).map(CGImageSourceGetCount) ?? 0
     }

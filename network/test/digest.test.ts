@@ -130,8 +130,7 @@ describe("twice a day", () => {
   });
 
   test("what the member read on another device is left out", async () => {
-    const laptop = await fixture.network.device(alice);
-    assert.equal(await laptop.join(), "approved");
+    const laptop = await fixture.device(alice);
     assert.equal(await laptop.signIn(), "approved");
     await laptop.setSeen(await timeOf(laptop, cocoa));
     await nextSecond();
@@ -204,8 +203,9 @@ describe("twice a day", () => {
   });
 
   test("a new device's first summary counts only posts after it was added", async () => {
-    const gina = newPerson(1301, "gina");
+    const gina = newPerson("gina");
     assert.equal(await fixture.joined(gina, (await as(alice).createInvite()).code), "approved");
+    assert.equal((await heard()).get("alice-phone")?.note.kind, "joined", "alice hears gina used her invite");
     assert.equal(await as(gina).signIn(), "approved");
     await listen(as(gina), "gina-phone");
     await runAfterSlot();

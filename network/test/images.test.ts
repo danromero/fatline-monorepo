@@ -11,7 +11,7 @@ const fixture = useCabin();
 const { as, joined, devices } = fixture;
 
 describe("images", () => {
-  const gina = newPerson(1007, "gina");
+  const gina = newPerson("gina");
   const text = new TextDecoder();
 
   /** Polls until `check` gives something, for work the server finishes after answering. */
@@ -49,18 +49,11 @@ describe("images", () => {
   });
 
   test("a member can upload 50 pictures a day", async () => {
-    const nora = newPerson(1401, "nora");
+    const nora = newPerson("nora");
     assert.equal(await joined(nora, (await as(alice).createInvite()).code), "approved");
     assert.equal(await as(nora).signIn(), "approved");
     for (let index = 0; index < 50; index++) await as(nora).uploadImage(TEST_PNG, "image/png");
     await rejects(as(nora).uploadImage(TEST_PNG, "image/png"), 429, /50 pictures in a day/);
-    // A link's preview picture is a copy too, so past the day's pictures it comes without one.
-    const linked = await as(nora).post({ text: "Menu", embeds: [{ url: "https://nora.example/test/page.html" }] });
-    const preview = await eventually(async () => {
-      const embed = findPost((await as(nora).feed()).posts, linked)?.embeds[0];
-      return embed?.type === "link" ? embed.preview : null;
-    });
-    assert.deepEqual([preview.title, preview.image], ["The Cabin Kitchen menu", undefined]);
     assert.ok(await as(bob).uploadImage(TEST_PNG, "image/png"), "it's per member");
   });
 
@@ -85,6 +78,22 @@ describe("images", () => {
     await rejects(as(alice).post({ text: "Not mine", embeds: [{ url: first.url }] }), 400, /image/);
   });
 
+  test("a post can have ten pictures, each the author's own, and two links besides", async () => {
+    assert.equal((await as(carol).network()).maxPictures, 10);
+    const pictures = await Promise.all(Array.from({ length: 10 }, () => as(carol).uploadImage(TEST_PNG, "image/png")));
+    const embeds = [...pictures.map((picture) => ({ url: picture.url })), { url: "https://a.example/" }, { url: "https://b.example/" }];
+    const hash = await as(carol).post({ text: "Ten pictures", embeds });
+    const post = findPost((await as(alice).feed()).posts, hash)!;
+    assert.deepEqual(post.embeds.map((embed) => embed.type), [...Array<string>(10).fill("image"), "link", "link"]);
+    const sources = post.embeds.flatMap((embed) => (embed.type === "image" ? [embed.src] : []));
+    assert.equal(new Set(sources).size, 10, "each picture has its own link");
+    assert.equal((await load(sources[9]!)).status, 200);
+
+    // One that isn't hers among them refuses the post.
+    const theirs = await as(bob).uploadImage(TEST_PNG, "image/png");
+    await rejects(as(carol).post({ text: "Not all mine", embeds: [...pictures.slice(0, 9).map((picture) => ({ url: picture.url })), { url: theirs.url }] }), 400, /image/);
+  });
+
   test("an expired or altered link is refused", async () => {
     const post = (await as(alice).feed()).posts.find((candidate) => candidate.embeds[0]?.type === "image")!;
     const embed = post.embeds[0] as { src: string };
@@ -97,16 +106,15 @@ describe("images", () => {
     assert.equal((await load(altered.toString())).status, 403);
   });
 
-  test("an image and a link, with the link's preview read by the server", async () => {
+  test("the server never reads a link's page, so a link has no preview until its author's app sends one", async () => {
+    // A page no other test links, so only a fetch for this post could read it.
+    const page = "https://menu.example/test/page.html?unread";
+    const loads = fixture.network.outside.pageLoads;
     const image = await as(bob).uploadImage(TEST_PNG, "image/png");
-    const page = "https://menu.example/test/page.html";
     const hash = await as(bob).post({ text: "Menu", embeds: [{ url: image.url }, { url: page }] });
-    const preview = await eventually(async () => {
-      const link = findPost((await as(alice).feed()).posts, hash)!.embeds[1];
-      return link?.type === "link" ? link.preview : null;
-    });
-    assert.deepEqual([preview.title, preview.description], ["The Cabin Kitchen menu", "Breakfast from 7, dinner on Saturdays & Sundays."]);
-    assert.equal((await load(preview.image!)).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(findPost((await as(alice).feed()).posts, hash)!.embeds[1], { type: "link", url: page, preview: null });
+    assert.equal(fixture.network.outside.pageLoads, loads, "the server never read the page");
   });
 
   test("a reply in activity comes with the pictures of the post it answers, and none of its other embeds", async () => {
@@ -121,15 +129,11 @@ describe("images", () => {
     assert.equal((await load(picture.src)).status, 200);
   });
 
-  test("a joining member's Farcaster picture is copied in, and anyone can upload their own", async () => {
+  test("anyone can upload their own picture, and only their own", async () => {
     const code = await as(alice).createInvite({ code: "PICTURES" });
-    fixture.network.farcaster.add(gina);
-    const client = await fixture.network.device(gina);
-    devices.set(gina.fid, client);
-    assert.equal(await client.join({ invite: code.code, avatar: "https://pictures.example/test/avatar.png" }), "approved");
-    assert.equal(await client.signIn(), "approved");
-    const copied = await eventually(async () => (await as(alice).members()).find((member) => member.fid === gina.fid)?.avatar);
-    assert.equal((await load(copied, "image/png")).status, 200);
+    await joined(gina, code.code);
+    assert.equal(await as(gina).signIn(), "approved");
+    assert.equal((await as(alice).members()).find((member) => member.fid === gina.fid)?.avatar, null, "the server fetches no picture");
 
     const picture = await as(bob).uploadImage(TEST_PNG, "image/png");
     const me = await as(bob).updateProfile({ avatar: picture.id });
@@ -150,22 +154,11 @@ describe("images", () => {
     assert.equal((await load(second.avatar!)).status, 404);
   });
 
-  test("a link that redirects somewhere broken has no preview, and doesn't stop the post's other link", async () => {
-    const hash = await as(bob).post({ text: "Two links", embeds: [{ url: "https://broken.example/test/bad-redirect" }, { url: "https://good.example/test/page.html" }] });
-    const preview = await eventually(async () => {
-      const embed = findPost((await as(alice).feed()).posts, hash)!.embeds[1];
-      return embed?.type === "link" ? embed.preview : null;
-    });
-    assert.equal(preview.title, "The Cabin Kitchen menu");
-    const broken = findPost((await as(alice).feed()).posts, hash)!.embeds[0];
-    assert.deepEqual(broken, { type: "link", url: "https://broken.example/test/bad-redirect", preview: null });
-  });
-
-  test("an app that reads its own links sends their previews, and the server fetches nothing", async () => {
+  test("an app sends its post's previews, and only that post shows them", async () => {
     // A page no other test links, so only a fetch for this post could read it.
     const page = "https://menu.example/test/page.html?supper";
-    const loads = fixture.network.farcaster.pageLoads;
-    const hash = await as(bob).post({ text: "Supper", embeds: [{ url: page }] }, { readsLinks: true });
+    const loads = fixture.network.outside.pageLoads;
+    const hash = await as(bob).post({ text: "Supper", embeds: [{ url: page }] });
     const linkOf = async (viewer: typeof alice, post: string) => {
       const embed = findPost((await as(viewer).feed()).posts, post)!.embeds[0]!;
       return embed.type === "link" ? embed : null;
@@ -178,41 +171,19 @@ describe("images", () => {
     assert.deepEqual([preview.title, preview.description], ["Supper at the Cabin", "Soup, then pie."]);
     assert.equal((await load(preview.image!)).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.equal(fixture.network.farcaster.pageLoads, loads, "the server never read the page");
+    assert.equal(fixture.network.outside.pageLoads, loads, "the server never read the page");
 
     // Only its author, only its own links, and nobody else's post of the same link shows it.
     await rejects(as(carol).sendPreviews(hash, [{ url: page, title: "Not yours" }]), 403);
     await rejects(as(bob).sendPreviews(hash, [{ url: "https://elsewhere.example/", title: "Elsewhere" }]), 400, /own links/);
     await rejects(as(bob).sendPreviews(hash, [{ url: page, image: (await as(carol).uploadImage(TEST_PNG, "image/png")).id }]), 400, /isn't on this network/);
     await rejects(as(bob).sendPreviews(hash, [{ url: page, title: "Hidden\u200Btext" }]), 400, /invisible/);
-    const same = await as(carol).post({ text: "Same link", embeds: [{ url: page }] }, { readsLinks: true });
+    const same = await as(carol).post({ text: "Same link", embeds: [{ url: page }] });
     assert.equal((await linkOf(alice, same))!.preview, null);
 
     // Deleting the post lets its preview's picture go.
     await as(bob).remove(hash);
     assert.equal((await load(preview.image!)).status, 404);
-  });
-
-  test("a member whose app sent no picture gets the one Farcaster has", async () => {
-    const farcaster = fixture.network.farcaster;
-    const picture = async (fid: number) => (await as(alice).members()).find((member) => member.fid === fid)?.avatar;
-
-    // Approved from Requests, having asked with no picture.
-    const hugo = newPerson(1008, "hugo");
-    farcaster.pictures.set(hugo.fid, "https://pictures.example/test/avatar.png");
-    assert.equal(await joined(hugo), "pending");
-    assert.ok(!farcaster.pictureAsked.includes(hugo.fid), "not while they wait");
-    await as(alice).approve(hugo.fid);
-    assert.equal((await load(await eventually(() => picture(hugo.fid)), "image/png")).status, 200);
-
-    // In with a code while Farcaster had no picture for them: the hourly check finds the one they set later.
-    const iris = newPerson(1009, "iris");
-    assert.equal(await joined(iris, (await as(alice).createInvite()).code), "approved");
-    await eventually(async () => farcaster.pictureAsked.includes(iris.fid));
-    assert.equal(await picture(iris.fid), null);
-    farcaster.pictures.set(iris.fid, "https://pictures.example/test/avatar.png");
-    for (let run = 0; run < 3; run++) await fixture.network.runHourly(now() + 25 * 60 * 60);
-    assert.equal((await load((await picture(iris.fid))!, "image/png")).status, 200);
   });
 
   test("an app can upload its member's Farcaster picture itself", async () => {
@@ -226,18 +197,15 @@ describe("images", () => {
     assert.equal((await load(member.avatar!)).status, 404);
   });
 
-  test("a link's preview and its picture go with the last post that has the link", async () => {
-    const link = "https://cafe.example/test/page.html";
-    const [first, second] = [await as(bob).post({ text: "Cafe", embeds: [{ url: link }] }), await as(gina).post({ text: "Same cafe", embeds: [{ url: link }] })];
-    const picture = await eventually(async () => {
-      const embed = findPost((await as(alice).feed()).posts, first)!.embeds[0];
-      return embed?.type === "link" ? embed.preview?.image : null;
-    });
-    assert.equal((await load(picture)).status, 200);
-    await as(bob).remove(first);
-    assert.equal((await load(picture)).status, 200, "gina's post still has the link");
-    await as(gina).remove(second);
-    assert.equal((await load(picture)).status, 404);
+  test("a GIF over 1 MB can't be a member's picture", async () => {
+    // 80,000 one-pixel frames, about 1.2 MB. Fine in a post, too large beside every post.
+    const large = await as(carol).uploadImage(animation(1, 80_000), "image/gif");
+    await rejects(as(carol).updateProfile({ avatar: large.id }), 400, /at most 1 MB/);
+    await rejects(as(carol).updateProfile({ farcasterPicture: large.id }), 400, /at most 1 MB/);
+    const small = await as(carol).updateProfile({ avatar: (await as(carol).uploadImage(animation(1, 30), "image/gif")).id });
+    assert.ok(small.ownAvatar);
+    assert.equal((await (await load(small.avatar!)).arrayBuffer()).byteLength, animation(1, 30).length, "a small one still moves");
+    await as(carol).updateProfile({ avatar: "farcaster" });
   });
 
   test("deleting a post deletes its images", async () => {
@@ -252,7 +220,7 @@ describe("images", () => {
     const image = await as(gina).uploadImage(TEST_PNG, "image/png");
     const hash = await as(gina).post({ text: "Mine", embeds: [{ url: image.url }] });
     const embed = findPost((await as(alice).feed()).posts, hash)!.embeds[0] as { full: string };
-    const avatar = (await as(alice).members()).find((member) => member.fid === gina.fid)!.avatar!;
+    const avatar = (await as(gina).updateProfile({ avatar: (await as(gina).uploadImage(TEST_PNG, "image/png")).id })).avatar!;
     await as(alice).removeMember(gina.fid);
     assert.equal((await load(embed.full)).status, 404);
     assert.equal((await load(avatar)).status, 404);

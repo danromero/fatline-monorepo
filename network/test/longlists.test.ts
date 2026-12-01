@@ -10,7 +10,7 @@ const { as, joined, devices } = fixture;
 
 describe("long lists", () => {
   test("posts quoting 100 others, and a thread of 101 replies with links, still load for everyone", async () => {
-    const otto = newPerson(1501, "otto");
+    const otto = newPerson("otto");
     assert.equal(await joined(otto, (await as(alice).createInvite()).code), "approved");
     assert.equal(await as(otto).signIn(), "approved");
     const quoted: string[] = [];
@@ -31,8 +31,8 @@ describe("long lists", () => {
   });
 
   test("the hourly cleanup takes more than 100 unused images at once", async () => {
-    for (const [index, fid] of [1502, 1503, 1504].entries()) {
-      const person = newPerson(fid, `uploader${index}`);
+    for (const index of [0, 1, 2]) {
+      const person = newPerson(`uploader${index}`);
       assert.equal(await joined(person, (await as(alice).createInvite()).code), "approved");
       assert.equal(await as(person).signIn(), "approved");
       await Promise.all(Array.from({ length: 40 }, () => as(person).uploadImage(TEST_PNG, "image/png")));

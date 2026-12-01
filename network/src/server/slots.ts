@@ -54,6 +54,27 @@ export function lastSlot(zone: string, now: number): number {
   return 0;
 }
 
+const calendars = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * The day it is in `zone` at `now`, as days since 1970 on that zone's calendar, so a device's day
+ * turns at its own midnight. A zone the runtime doesn't know counts in UTC.
+ */
+export function dayIn(zone: string, now: number): number {
+  let format = calendars.get(zone);
+  if (!format) {
+    try {
+      format = new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "numeric", day: "numeric" });
+    } catch {
+      return Math.floor(now / 86400);
+    }
+    calendars.set(zone, format);
+  }
+  const part: Record<string, number> = {};
+  for (const { type, value } of format.formatToParts(now * 1000)) part[type] = Number(value);
+  return Math.floor(Date.UTC(part.year!, part.month! - 1, part.day!) / 86_400_000);
+}
+
 /** The first slot in `zone` after `now`. For tests and the demo. */
 export function nextSlot(zone: string, now: number): number {
   for (let at = (Math.floor(now / STEP) + 1) * STEP; at <= now + LONGEST_GAP + STEP; at += STEP) {

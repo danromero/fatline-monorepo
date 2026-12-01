@@ -13,13 +13,29 @@ struct NetworkProfileView: View {
     @State private var changingPicture = false
     @State private var picked: PhotosPickerItem?
     @State private var error: String?
-    @State private var avatar: CGImage?
+    @State private var gifTooLarge = false
+    @State private var pickedAvatar: CGImage?
+    @State private var loadedAvatar: (identity: String, image: CGImage)?
 
     private static let maxName = 32
     private static let maxBio = 160
+    private static let avatarPixels = 192
 
     private var valid: Bool { name.count <= Self.maxName && bio.count <= Self.maxBio }
-    private var ownAvatar: Bool { model.you?.ownAvatar ?? false }
+
+    private var avatarURL: URL? {
+        guard let link = model.you?.avatar, let host = model.selectedHost else { return nil }
+        return FeedCast.networkMediaURL(link, host: host)
+    }
+
+    private var avatarIdentity: String? { avatarURL.map(CastImages.identity) }
+
+    private var shownAvatar: CGImage? {
+        let identity = avatarIdentity
+        return pickedAvatar
+            ?? loadedAvatar.flatMap { $0.identity == identity ? $0.image : nil }
+            ?? avatarURL.flatMap { CastImages.cached($0, maxPixels: Self.avatarPixels) }
+    }
 
     var body: some View {
         ScrollView {
@@ -35,14 +51,6 @@ struct NetworkProfileView: View {
                         }
                         .buttonStyle(FatlineOutlineButton())
                         .disabled(changingPicture)
-                        if ownAvatar {
-                            Button("Use Farcaster Picture") { change(to: nil) }
-                                .buttonStyle(.plain)
-                                .font(FatlineStyle.meta)
-                                .foregroundStyle(FatlineStyle.ink)
-                                .frame(minHeight: FatlineStyle.buttonHitHeight)
-                                .disabled(changingPicture)
-                        }
                     }
                 }
                 .padding(.top, FatlineStyle.gutter)
@@ -53,9 +61,6 @@ struct NetworkProfileView: View {
                 HStack(alignment: .firstTextBaseline, spacing: FatlineStyle.itemGap) {
                     Text(verbatim: model.you?.username ?? "").font(FatlineStyle.bodyStrong)
                     Spacer(minLength: FatlineStyle.itemGap)
-                    Text("From Farcaster")
-                        .font(FatlineStyle.meta)
-                        .foregroundStyle(FatlineStyle.secondary)
                 }
                 .padding(.top, FatlineStyle.gutter + FatlineStyle.itemGap)
                 if let error {
@@ -87,13 +92,22 @@ struct NetworkProfileView: View {
             name = model.you?.displayName ?? ""
             bio = model.you?.bio ?? ""
         }
-        .task(id: model.you?.avatar) { await loadAvatar() }
+        .task(id: avatarIdentity) { await loadAvatar() }
+        .alert("That GIF is too large", isPresented: $gifTooLarge) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("A GIF for your picture can be at most 1 MB. Choose a smaller one, or a picture that doesn’t move.")
+        }
         .onChange(of: picked) { _, item in
             guard let item else { return }
             picked = nil
             Task {
                 guard let image = await NetworkComposer.images(from: [item]).first else {
                     error = "That isn’t a picture Fatline can read."
+                    return
+                }
+                guard image.fitsProfile else {
+                    gifTooLarge = true
                     return
                 }
                 change(to: image)
@@ -109,10 +123,11 @@ struct NetworkProfileView: View {
 
     /// The picture, or initials until there is one.
     private var picture: some View {
-        ZStack {
+        let shown = shownAvatar
+        return ZStack {
             Circle().fill(FatlineStyle.quiet)
-            if let avatar {
-                Image(decorative: avatar, scale: 1).resizable().interpolation(.high).scaledToFill()
+            if let shown {
+                Image(decorative: shown, scale: 1).resizable().interpolation(.high).scaledToFill()
             } else {
                 Text(String((model.you?.username ?? "").filter(\.isLetter).prefix(2)).uppercased())
                     .font(FatlineStyle.bodyStrong)
@@ -155,20 +170,28 @@ struct NetworkProfileView: View {
     }
 
     private func loadAvatar() async {
-        guard let link = model.you?.avatar, let host = model.selectedHost, let url = FeedCast.networkMediaURL(link, host: host) else {
-            avatar = nil
+        guard let url = avatarURL, let identity = avatarIdentity else {
+            loadedAvatar = nil
             return
         }
-        avatar = await CastImages.load(url, maxPixels: 192)
+        if pickedAvatar == nil, CastImages.cached(url, maxPixels: Self.avatarPixels) != nil { return }
+        let loaded = await CastImages.load(url, maxPixels: Self.avatarPixels)
+        loadedAvatar = loaded.map { (identity, $0) }
+        if loaded != nil { pickedAvatar = nil }
     }
 
-    /// Uploads a new picture, or with nil goes back to the Farcaster one.
-    private func change(to image: NetworkImage?) {
+    /// Uploads a new picture.
+    private func change(to image: NetworkImage) {
         changingPicture = true
         error = nil
-        if let image { avatar = image.thumbnail }
+        pickedAvatar = image.thumbnail
         Task {
-            do { try await model.setAvatar(image) } catch { self.error = error.localizedDescription }
+            do {
+                try await model.setAvatar(image)
+            } catch {
+                pickedAvatar = nil
+                self.error = error.localizedDescription
+            }
             changingPicture = false
         }
     }

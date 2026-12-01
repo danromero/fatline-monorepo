@@ -2,51 +2,51 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { parseArgs } from "node:util";
-import { english, generateMnemonic } from "viem/accounts";
 import { networkHost, parseInvite } from "../src/protocol/approvals.ts";
-import { fidOf, DEFAULT_RPC } from "../src/protocol/chain.ts";
 import { imageURL, makeLike, makePost, makeRemoval, makeUnlike } from "../src/protocol/messages.ts";
 import type { Embed, PostRef } from "../src/protocol/messages.ts";
 import { toHex } from "../src/protocol/protobuf.ts";
 import { NetworkClient } from "./client.ts";
 import { clientFrom, identityFrom, keyFileFor, readKeyFile, remember, writeKeyFile } from "./keyfile.ts";
 import type { KeyFile } from "./keyfile.ts";
-import { approveDevice, approveNetworkKey, custodyAddress, Ed25519Key } from "./keys.ts";
+import { accountRequest, approveNetworkKey, Ed25519Key } from "./keys.ts";
+import type { Identity } from "./keys.ts";
 
 const HELP = `Usage: npm run client -- <command> [options]
 
-  sample                         Print a join request and one signed message of each type. Uses new
-                                 keys and a new phrase, and sends nothing.
-  device --keys FILE [--fid N]   Approve a device key with the phrase in FATLINE_PHRASE. Looks up
-                                 the FID on Optimism unless --fid is given.
-  join TARGET --keys FILE        Ask to join. TARGET is an address or CODE@host. [--avatar URL]
-  session HOST --keys FILE       Sign in, once the admin has let you in.
+  sample                         Print an account request, a join, and one signed message of each type.
+                                 Uses new keys, and sends nothing.
+  open CODE@host USERNAME --keys FILE
+                                 Open an account with an invite, on a new device key kept in FILE (new
+                                 or empty), and join with a network key.
+  join HOST --keys FILE          Approve a new network key with the device's key, as after losing one.
+  session HOST --keys FILE       Sign in.
   post HOST TEXT --keys FILE     [--image PATH]... [--link URL]... [--quote FID:HASH] [--reply FID:HASH]
+  story HOST [TEXT] --keys FILE  [--image PATH]. On a network that takes stories: a line, a picture, or both
+  stories HOST --keys FILE       Live stories, by person
+  seen HOST HASH --keys FILE     Marks a story watched, for its author's Seen by
   like | unlike HOST FID:HASH --keys FILE
   delete HOST HASH --keys FILE
   network | feed | members | activity | admin-link HOST --keys FILE
   thread HOST HASH --keys FILE
 
   For the admin:
-  requests | invites | blocks | reports | log HOST --keys FILE
-  approve | refuse | remove | unblock HOST FID --keys FILE
+  invites | blocks | reports | log HOST --keys FILE
+  remove | unblock HOST FID --keys FILE
   invite HOST --keys FILE [--code CODE] [--uses N | --uses unlimited]
-  settings HOST --keys FILE [--name NAME] [--retention "30 days" | --retention forever]
+  settings HOST --keys FILE [--name NAME] [--retention "30 days" | --retention "14 days" | --retention forever]
 
-Keys are kept in FILE in plain text. Use this only for testing.
-The phrase is read from FATLINE_PHRASE so it stays out of shell history.`;
+Keys are kept in FILE in plain text, one account on one network. Use this only for testing.`;
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     keys: { type: "string" },
-    fid: { type: "string" },
-    avatar: { type: "string" },
+
     image: { type: "string", multiple: true },
     link: { type: "string", multiple: true },
     quote: { type: "string" },
     reply: { type: "string" },
-    rpc: { type: "string" },
     code: { type: "string" },
     uses: { type: "string" },
     name: { type: "string" },
@@ -62,7 +62,7 @@ function fail(message: string): never {
 
 function loadKeys(): KeyFile {
   if (!values.keys) fail("Needs --keys FILE");
-  if (!existsSync(values.keys)) fail(`No key file at ${values.keys}. Run device first.`);
+  if (!existsSync(values.keys)) fail(`No key file at ${values.keys}. Run open first.`);
   return readKeyFile(values.keys);
 }
 
@@ -71,7 +71,7 @@ function saveKeys(keys: KeyFile) {
 }
 
 function clientFor(keys: KeyFile, host: string): NetworkClient {
-  return clientFrom(keys, host) ?? fail(`Not joined to ${host}. Run join first.`);
+  return clientFrom(keys, host) ?? fail(`Not joined to ${host}. Run open first.`);
 }
 
 function hostArgument(text: string | undefined): string {
@@ -98,9 +98,9 @@ async function main() {
       return;
 
     case "sample": {
-      const phrase = generateMnemonic(english);
       const host = "friends.example.com";
-      const identity = await approveDevice(phrase, 1, Ed25519Key.random());
+      const { device, request } = accountRequest(host, "sam", "SAMPLE");
+      const identity: Identity = { fid: 1_000_000_000_000, custody: "", device, approval: { issuedAt: 0, signature: "" } };
       const networkKey = Ed25519Key.random();
       const client = new NetworkClient(identity, { host, networkKey, approval: approveNetworkKey(identity, host, networkKey) });
       const target = { fid: 1, hash: "0x" + "ab".repeat(20) };
@@ -114,34 +114,29 @@ async function main() {
         unlike: await makeUnlike(1, target, networkKey),
       };
       print({
-        custody: identity.custody,
-        joinRequest: client.joinRequest({ invite: "SAMPLE" }),
+        accountRequest: { ...request },
+        joinRequest: client.joinRequest(),
         messages: Object.fromEntries(Object.entries(messages).map(([name, message]) => [name, { hash: message.hash, bytes: toHex(message.bytes) }])),
       });
       return;
     }
 
-    case "device": {
+    case "open": {
       if (!values.keys) fail("Needs --keys FILE");
-      const phrase = process.env.FATLINE_PHRASE;
-      if (!phrase) fail("Set FATLINE_PHRASE to the recovery phrase.");
-      const custody = custodyAddress(phrase);
-      const fid = values.fid ? Number(values.fid) : await fidOf(custody, values.rpc ?? DEFAULT_RPC);
-      if (!fid) fail(`No FID belongs to ${custody}.`);
-      const identity = await approveDevice(phrase, fid, Ed25519Key.random());
-      // An empty file, as `mktemp` makes, is a new key file.
-      const existing = existsSync(values.keys) && statSync(values.keys).size > 0 ? loadKeys() : undefined;
-      saveKeys(keyFileFor(identity, existing?.fid === fid ? existing.networks : {}));
-      console.log(`Approved a device key for FID ${fid}, custody ${identity.custody}.`);
+      // An empty file, as `mktemp` makes, is a new key file. A file with keys in it stays as it is.
+      if (existsSync(values.keys) && statSync(values.keys).size > 0) fail(`${values.keys} already holds keys. Use a new file.`);
+      const invite = parseInvite(rest[0] ?? "") ?? fail(`Expected CODE@host, got ${rest[0] ?? "(none)"}`);
+      const client = await NetworkClient.openAccount(invite.host, { invite: invite.code, username: rest[1] ?? fail("Needs a username") });
+      saveKeys(remember(keyFileFor(client.identity), client));
+      console.log(`Opened member ${client.fid} on ${invite.host}.`);
       return;
     }
 
     case "join": {
       const keys = loadKeys();
-      const invite = parseInvite(rest[0] ?? "");
-      const host = invite?.host ?? hostArgument(rest[0]);
-      const client = keys.networks[host] ? clientFor(keys, host) : NetworkClient.forNetwork(identityFrom(keys), host);
-      const status = await client.join({ invite: invite?.code, avatar: values.avatar });
+      const host = hostArgument(rest[0]);
+      const client = NetworkClient.forNetwork(identityFrom(keys), host);
+      const status = await client.join();
       saveKeys(remember(keys, client));
       console.log(status);
       return;
@@ -175,6 +170,33 @@ async function main() {
       return;
     }
 
+    case "story": {
+      const client = clientFor(loadKeys(), hostArgument(rest[0]));
+      const [path, extra] = values.image ?? [];
+      if (extra) fail("A story has at most one picture.");
+      let image: string | undefined;
+      if (path) {
+        const type = IMAGE_TYPES[extname(path).toLowerCase() as keyof typeof IMAGE_TYPES];
+        if (!type) fail(`Only JPEG, PNG, and GIF: ${path}`);
+        image = (await client.uploadImage(readFileSync(path), type)).url;
+      }
+      console.log(await client.story({ text: rest[1], image }));
+      return;
+    }
+
+    case "stories": {
+      const client = clientFor(loadKeys(), hostArgument(rest[0]));
+      print(await client.stories());
+      return;
+    }
+
+    case "seen": {
+      const client = clientFor(loadKeys(), hostArgument(rest[0]));
+      await client.seen(rest[1] ?? fail("Needs a story's hash"));
+      console.log("seen");
+      return;
+    }
+
     case "like":
     case "unlike": {
       const client = clientFor(loadKeys(), hostArgument(rest[0]));
@@ -205,25 +227,22 @@ async function main() {
       return;
     }
 
-    case "requests":
     case "invites":
     case "blocks":
     case "reports":
     case "log": {
       const client = clientFor(loadKeys(), hostArgument(rest[0]));
-      const read = { requests: () => client.requests(), invites: () => client.invites(), blocks: () => client.blocks(), reports: () => client.reports(), log: () => client.log() };
+      const read = { invites: () => client.invites(), blocks: () => client.blocks(), reports: () => client.reports(), log: () => client.log() };
       print(await read[command]());
       return;
     }
 
-    case "approve":
-    case "refuse":
     case "remove":
     case "unblock": {
       const client = clientFor(loadKeys(), hostArgument(rest[0]));
       const fid = Number(rest[1]);
       if (!Number.isSafeInteger(fid) || fid < 1) fail("Needs an FID");
-      const act = { approve: () => client.approve(fid), refuse: () => client.refuse(fid), remove: () => client.removeMember(fid), unblock: () => client.unblock(fid) };
+      const act = { remove: () => client.removeMember(fid), unblock: () => client.unblock(fid) };
       await act[command]();
       console.log("done");
       return;
@@ -239,7 +258,7 @@ async function main() {
 
     case "settings": {
       const client = clientFor(loadKeys(), hostArgument(rest[0]));
-      const retention = values.retention as "30 days" | "forever" | undefined;
+      const retention = values.retention as "14 days" | "30 days" | "forever" | undefined;
       print(values.name !== undefined || retention ? await client.updateSettings({ name: values.name, retention }) : await client.settings());
       return;
     }

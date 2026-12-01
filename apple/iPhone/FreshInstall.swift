@@ -17,6 +17,7 @@ enum FreshInstall {
     /// First thing in `FatlineApp.init`, before anything reads the Keychain.
     static func runForApp() -> Outcome {
         let defaults = UserDefaults.standard
+        if defaults.bool(forKey: markerKey) { return .earlierInstall }
         let saved = defaults.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
         let outcome = run(folder: Platform.appFolder, settings: Array(saved.keys),
                           service: Bundle.main.bundleIdentifier ?? "Fatline", pushGroup: PushKeychain.appGroup)
@@ -59,5 +60,21 @@ enum FreshInstall {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
         let status = SecItemDelete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+/// What builds with Farcaster left in this iPhone's Keychain and files: the Farcaster posting key, the
+/// connection (a code, or a Neynar key), and each account's saved feed and drafts. Nothing in this build
+/// reads them, so they go at launch, once and quietly. Network memberships, and the device key a
+/// recovery phrase approved for them, stay.
+enum FarcasterLeftovers {
+    private static let doneKey = "farcasterLeftoversCleared" + DevProfile.suffix
+
+    static func clear(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: doneKey) else { return }
+        let posting = (try? KeychainValue<Data>(account: "posting-account-v1").remove()) != nil
+        let connection = (try? KeychainValue<Data>(account: "connection-v1").remove()) != nil
+        try? FileManager.default.removeItem(at: Platform.appFolder.appending(path: "Accounts", directoryHint: .isDirectory))
+        if posting && connection { defaults.set(true, forKey: doneKey) }
     }
 }

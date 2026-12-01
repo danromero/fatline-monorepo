@@ -1,4 +1,3 @@
-#if os(iOS)
 import Security
 import XCTest
 @testable import Fatline
@@ -149,4 +148,3 @@ final class FreshInstallTests: XCTestCase {
         XCTAssertEqual(try keys.load(), [], "Saving none deletes the item")
     }
 }
-#endif

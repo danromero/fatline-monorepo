@@ -49,7 +49,7 @@ struct NetworkNotificationsView: View {
         .scrollBounceBehavior(.basedOnSize)
         .foregroundStyle(FatlineStyle.ink)
         .background(FatlineStyle.paper.ignoresSafeArea())
-        .fatlineTitle("Notifications")
+        .networkTitle("Notifications")
         .task {
             await push.refreshAuthorization()
             // Someone who joined before notifications, and hasn't been asked: iOS asks here.

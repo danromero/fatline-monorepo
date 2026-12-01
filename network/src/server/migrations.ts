@@ -6,6 +6,38 @@
 const CHANGED = `INSERT INTO settings (key, value) VALUES ('version', '1')
   ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 WHERE CAST(value AS INTEGER) % 2 = 0`;
 
+/** Moves `key` in settings from even to odd, as CHANGED does the version, for the read tags (store.ts, versionTag). */
+const moved = (key: string) => `INSERT INTO settings (key, value) VALUES ('${key}', '1')
+  ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 WHERE CAST(value AS INTEGER) % 2 = 0`;
+
+/**
+ * Moves the Activity count of each member `which` names (`= x`, `IN (a, b)`, or `IN (SELECT …)`) from
+ * even to odd. Only a member who has read Activity has a row (versionTag makes it), so nobody else costs a write.
+ */
+const activityOf = (which: string) => `UPDATE member_versions SET activity = activity + 1 WHERE fid ${which} AND activity % 2 = 0`;
+
+/**
+ * Moves the Activity of everyone it lists the post with hash `hash` for, given its author and parent's
+ * author: them, whom it mentions, and whose post it quotes. Separate statements, since one over a UNION
+ * reads its temporary table too.
+ */
+const activityOfPost = (hash: string, fid: string, parentFid: string) => [
+  activityOf(`IN (${fid}, ${parentFid})`),
+  activityOf(`IN (SELECT fid FROM mentions WHERE post = ${hash})`),
+  activityOf(`IN (SELECT quoted_fid FROM quotes WHERE post = ${hash})`),
+].join("; ");
+
+/**
+ * The post a stored link names when it's a post link, `https://<any host>/p/<hash>`, lowercase, for the
+ * migration that fills quotes. Migrations don't know the network's address, so the host isn't checked:
+ * the hash must name a post here, and a post's hash is its own signed bytes, which only this network has.
+ */
+const LINK_URL = "json_extract(j.value, '$.url')";
+const LINK_REST = `substr(${LINK_URL}, 9)`;
+const LINK_PATH = `substr(${LINK_REST}, instr(${LINK_REST}, '/'))`;
+const LINKED_POST = `CASE WHEN lower(substr(${LINK_URL}, 1, 8)) = 'https://' AND instr(${LINK_REST}, '/') > 1
+  AND length(${LINK_PATH}) = 45 AND lower(substr(${LINK_PATH}, 1, 5)) = '/p/0x' THEN lower(substr(${LINK_PATH}, 4)) END`;
+
 export const MIGRATIONS: string[][] = [
   [
     `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -260,5 +292,414 @@ export const MIGRATIONS: string[][] = [
     `ALTER TABLE push_targets ADD COLUMN digest_mark INTEGER NOT NULL DEFAULT 0`,
     `UPDATE push_targets SET digest_slot = added`,
     `CREATE INDEX push_targets_by_digest ON push_targets (level, tz, digest_slot)`,
+  ],
+  [
+    // Invite links from the app: who an invite is for, as a name only the admin sees, or an account
+    // only it lets in (its FID, and its username as of then, for the lists); and who used it last.
+    `ALTER TABLE invites ADD COLUMN note TEXT`,
+    `ALTER TABLE invites ADD COLUMN for_fid INTEGER`,
+    `ALTER TABLE invites ADD COLUMN for_username TEXT`,
+    `ALTER TABLE invites ADD COLUMN used_by INTEGER`,
+  ],
+  [
+    // Replies to replies. root is the post a reply's conversation started from, null on a post; every
+    // reply until now answered a post, so it's the parent. The trigger fills it in for a reply an older
+    // Worker writes, after a rollback.
+    `ALTER TABLE posts ADD COLUMN root TEXT`,
+    `UPDATE posts SET root = parent WHERE parent IS NOT NULL`,
+    `CREATE INDEX posts_by_root ON posts (root, time DESC, hash DESC) WHERE root IS NOT NULL`,
+    `CREATE TRIGGER posts_root AFTER INSERT ON posts WHEN NEW.parent IS NOT NULL AND NEW.root IS NULL
+      BEGIN UPDATE posts SET root = COALESCE((SELECT root FROM posts WHERE hash = NEW.parent), NEW.parent) WHERE hash = NEW.hash; END`,
+    // The feed, one conversation an item, goes by active: on a post, the time of the newest post in its
+    // conversation, its own or a reply's; null on a reply. Triggers keep it, whichever Worker writes.
+    `ALTER TABLE posts ADD COLUMN active INTEGER`,
+    `UPDATE posts SET active = MAX(time, COALESCE((SELECT MAX(r.time) FROM posts r WHERE r.root = posts.hash), 0)) WHERE parent IS NULL`,
+    `CREATE INDEX posts_by_active ON posts (active DESC, hash DESC) WHERE parent IS NULL`,
+    `CREATE TRIGGER posts_active_post AFTER INSERT ON posts WHEN NEW.parent IS NULL
+      BEGIN UPDATE posts SET active = NEW.time WHERE hash = NEW.hash; END`,
+    `CREATE TRIGGER posts_active_reply AFTER INSERT ON posts WHEN NEW.parent IS NOT NULL
+      BEGIN UPDATE posts SET active = MAX(COALESCE(active, 0), NEW.time)
+        WHERE hash = COALESCE(NEW.root, (SELECT root FROM posts WHERE hash = NEW.parent), NEW.parent); END`,
+    `CREATE TRIGGER posts_active_removed AFTER DELETE ON posts WHEN OLD.root IS NOT NULL
+      BEGIN UPDATE posts SET active = MAX(time, COALESCE((SELECT MAX(r.time) FROM posts r WHERE r.root = OLD.root), 0)) WHERE hash = OLD.root; END`,
+    // A reply with replies now leaves a placeholder too. When a placeholder's last reply goes, the
+    // trigger takes the placeholder and counts it out of its own parent. SQLite won't run the trigger
+    // inside itself, so a placeholder left with none under it that way goes in deletionStatements' sweep.
+    `DROP TRIGGER posts_reply_removed`,
+    `CREATE TRIGGER posts_reply_removed AFTER DELETE ON posts WHEN OLD.parent IS NOT NULL
+      BEGIN UPDATE posts SET reply_count = reply_count - 1 WHERE hash = OLD.parent;
+      UPDATE posts SET reply_count = reply_count - 1
+        WHERE hash = (SELECT parent FROM posts WHERE hash = OLD.parent AND deleted IS NOT NULL AND reply_count = 0);
+      DELETE FROM posts WHERE hash = OLD.parent AND deleted IS NOT NULL AND reply_count = 0; END`,
+    `CREATE INDEX posts_empty_placeholders ON posts (hash) WHERE deleted IS NOT NULL AND reply_count = 0`,
+  ],
+  [
+    // The approval of each network key that signed a post, for apps checking a post back to its
+    // author's custody address (GET /keys/{key}). network_keys keeps an account's newest 10, so a key
+    // that posted is copied here with its first post, and stays while its author is a member.
+    `CREATE TABLE key_approvals (
+      key TEXT PRIMARY KEY, fid INTEGER NOT NULL, device_key TEXT NOT NULL, issued INTEGER NOT NULL, signature TEXT NOT NULL)`,
+    `CREATE INDEX key_approvals_by_fid ON key_approvals (fid)`,
+    // Which keys signed the posts already here isn't in a column, so every member's kept key is copied.
+    `INSERT INTO key_approvals (key, fid, device_key, issued, signature)
+      SELECT key, fid, device_key, issued, signature FROM network_keys WHERE fid IN (SELECT fid FROM members)`,
+  ],
+  [
+    // The server no longer reads links' pages: each post's previews come from its author's app. Every
+    // preview it read moves onto the posts that have its link and no preview of their own, so nothing
+    // shown changes, and link_previews empties. The triggers on both keep each picture's count right
+    // on the way: one use per post now, instead of one for the link. The empty table and its triggers
+    // stay for one release, so a rollback to a Worker that still reads it works.
+    `UPDATE post_links SET
+      title = (SELECT title FROM link_previews WHERE url = post_links.url),
+      description = (SELECT description FROM link_previews WHERE url = post_links.url),
+      image = (SELECT image FROM link_previews WHERE url = post_links.url)
+      WHERE title IS NULL AND description IS NULL AND image IS NULL AND url IN (SELECT url FROM link_previews)`,
+    `DELETE FROM link_previews`,
+  ],
+  [
+    // What's left of the server reading links, emptied by the migration before, and indexes no query
+    // reads, each a row written with every insert. The trigger goes first: it deletes from
+    // link_previews, and SQLite only drops a table's own triggers with it.
+    `DROP TRIGGER post_links_removed`,
+    `DROP TABLE link_previews`,
+    `DROP INDEX post_links_by_url`,
+    `DROP INDEX post_media_by_media`,
+    `DROP INDEX members_by_avatar_media`,
+    `DROP INDEX members_by_farcaster_media`,
+    // posts_empty_placeholders took its place (deletion.ts).
+    `DROP INDEX posts_placeholders`,
+  ],
+  [
+    // Feeds show who joined from here on (joinsFor in posts.ts), so a network doesn't fill with the
+    // joins of everyone already in it. A new network has nobody yet, so every join shows.
+    `INSERT OR IGNORE INTO settings (key, value) SELECT 'joins_after', CAST(COALESCE(MAX(joined), 0) AS TEXT) FROM members`,
+    // Each feed read looks up only the joins since then, not every member. One entry a join, which is rare.
+    `CREATE INDEX members_by_joined ON members (joined)`,
+  ],
+  [
+    // Who quoted whose post, by a quote or by a link to a post here, so a member's activity reads quotes
+    // of their posts by index, newest first. A row goes with either post (deletion.ts). Quoting yourself
+    // has none. Filled from the posts already here; nothing else changes.
+    `CREATE TABLE quotes (
+      post TEXT NOT NULL, quoted TEXT NOT NULL, quoted_fid INTEGER NOT NULL, author INTEGER NOT NULL, time INTEGER NOT NULL,
+      PRIMARY KEY (post, quoted))`,
+    `CREATE INDEX quotes_by_quoted_fid ON quotes (quoted_fid, time DESC, post DESC)`,
+    `CREATE INDEX quotes_by_quoted ON quotes (quoted)`,
+    `INSERT OR IGNORE INTO quotes (post, quoted, quoted_fid, author, time)
+      SELECT p.hash, q.hash, q.fid, p.fid, p.time FROM posts p, json_each(p.embeds) j
+        JOIN posts q ON q.hash = CASE json_extract(j.value, '$.kind') WHEN 'post' THEN json_extract(j.value, '$.hash') WHEN 'link' THEN ${LINKED_POST} END
+      WHERE p.deleted IS NULL AND q.deleted IS NULL AND q.fid != p.fid`,
+  ],
+  [
+    // Feedback (feedback.ts): a copy of each post that said @feedback, with the posts above it and the
+    // posts they quote, as JSON in conversation, kept until an admin deletes it, past the post itself.
+    // status is new, done, or wont; tag is bug, idea, other, or null.
+    `CREATE TABLE feedback (
+      post TEXT PRIMARY KEY, fid INTEGER NOT NULL, time INTEGER NOT NULL, saved INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'new', tag TEXT, note TEXT NOT NULL DEFAULT '', closed INTEGER, conversation TEXT NOT NULL)`,
+    `CREATE INDEX feedback_by_saved ON feedback (saved DESC)`,
+    `CREATE INDEX feedback_by_fid ON feedback (fid, saved)`,
+    // A copy's pictures, each counted as a use like a post's, so the cleanup keeps them while the copy is kept.
+    `CREATE TABLE feedback_media (feedback TEXT NOT NULL, media TEXT NOT NULL, PRIMARY KEY (feedback, media))`,
+    `CREATE TRIGGER feedback_media_added AFTER INSERT ON feedback_media BEGIN UPDATE media SET uses = uses + 1, attached = 1 WHERE id = NEW.media; END`,
+    `CREATE TRIGGER feedback_media_removed AFTER DELETE ON feedback_media BEGIN UPDATE media SET uses = uses - 1 WHERE id = OLD.media; END`,
+    `CREATE TRIGGER feedback_removed AFTER DELETE ON feedback BEGIN DELETE FROM feedback_media WHERE feedback = OLD.post; END`,
+  ],
+  [
+    // Stories (docs/NETWORK.md, Stories): posts marked as one, live for a day, kept out of feeds,
+    // threads, and summaries. Only a network with STORIES=on takes them; elsewhere every row keeps 0.
+    `ALTER TABLE posts ADD COLUMN story INTEGER NOT NULL DEFAULT 0`,
+    // GET /stories reads live stories by time, and the hourly job finds ended ones the same way.
+    `CREATE INDEX posts_live_stories ON posts (time, hash) WHERE story = 1 AND deleted IS NULL`,
+    // Who watched each story, for its author's Seen by and each viewer's rings. They go with the story
+    // and with the member (deletion.ts). Not a change feeds show, so no version trigger.
+    `CREATE TABLE story_views (post TEXT NOT NULL, fid INTEGER NOT NULL, time INTEGER NOT NULL, PRIMARY KEY (post, fid))`,
+    `CREATE INDEX story_views_by_fid ON story_views (fid, time)`,
+  ],
+  [
+    // The name a device gave a network key it approved for a browser, such as "Chrome on Mac"
+    // (docs/NETWORK.md, Browsers). Null for an app's own key. Adds a column; nothing else changes.
+    `ALTER TABLE network_keys ADD COLUMN label TEXT`,
+  ],
+  [
+    // Errors the apps showed (errors.ts), one line each, for the admin pages' Errors tab and the admin's
+    // Activity. Kept until the admin deletes them, at most the newest 1,000, past the member leaving.
+    `CREATE TABLE app_errors (
+      id INTEGER PRIMARY KEY, fid INTEGER NOT NULL, time INTEGER NOT NULL, app TEXT NOT NULL DEFAULT '',
+      request TEXT NOT NULL DEFAULT '', status INTEGER, message TEXT NOT NULL)`,
+    `CREATE INDEX app_errors_by_fid ON app_errors (fid, time)`,
+    // The admin's Activity shows errors and feedback copies, so its ETag moves with them. A counter of its
+    // own, so members' feeds aren't read again for them. Even to odd only, as the version moves: the
+    // admin's read moves it on to even (versionTag), so deleting 500 at once writes it once.
+    `INSERT OR IGNORE INTO settings (key, value) VALUES ('inbox', '0')`,
+    ...[
+      ["errors_added", "AFTER INSERT ON app_errors"], ["errors_removed", "AFTER DELETE ON app_errors"],
+      ["feedback_added", "AFTER INSERT ON feedback"], ["feedback_removed", "AFTER DELETE ON feedback"],
+    ].map(([name, when]) => `CREATE TRIGGER inbox_${name} ${when} BEGIN
+      UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'inbox' AND CAST(value AS INTEGER) % 2 = 0; END`),
+  ],
+  // A feedback copy keeps the post that said @feedback, which its author sent the admin, but the posts
+  // above it and the ones it quotes are other members': when one goes, by its author, retention, their
+  // leaving, or Delete all, it goes from every copy too, and its pictures with it, unless the copy's
+  // other posts show them. feedback_posts lists which copies hold which of those posts, so a delete
+  // that isn't in any copy costs one indexed read. A post becoming a placeholder counts once; deleting
+  // the placeholder later finds nothing left.
+  [
+    `CREATE TABLE feedback_posts (post TEXT NOT NULL, feedback TEXT NOT NULL, PRIMARY KEY (post, feedback))`,
+    `CREATE INDEX feedback_posts_by_feedback ON feedback_posts (feedback)`,
+    `INSERT OR IGNORE INTO feedback_posts (post, feedback) SELECT json_extract(e.value, '$.hash'), f.post FROM feedback f, json_each(f.conversation) e
+      WHERE json_extract(e.value, '$.depth') != 0 AND NOT json_extract(e.value, '$.gone')`,
+    `CREATE TRIGGER feedback_posts_added AFTER INSERT ON feedback BEGIN
+      INSERT OR IGNORE INTO feedback_posts (post, feedback) SELECT json_extract(e.value, '$.hash'), NEW.post FROM json_each(NEW.conversation) e
+        WHERE json_extract(e.value, '$.depth') != 0 AND NOT json_extract(e.value, '$.gone'); END`,
+    `CREATE TRIGGER feedback_posts_removed AFTER DELETE ON feedback BEGIN DELETE FROM feedback_posts WHERE feedback = OLD.post; END`,
+    ...[
+      ["feedback_post_deleted", "AFTER UPDATE OF deleted ON posts WHEN OLD.deleted IS NULL AND NEW.deleted IS NOT NULL"],
+      ["feedback_post_removed", "AFTER DELETE ON posts WHEN OLD.deleted IS NULL"],
+    ].map(([name, when]) => `CREATE TRIGGER ${name} ${when} AND EXISTS (SELECT 1 FROM feedback_posts WHERE post = OLD.hash) BEGIN
+      DELETE FROM feedback_media WHERE rowid IN (
+        SELECT m.rowid FROM feedback_posts c JOIN feedback f ON f.post = c.feedback, json_each(f.conversation) e, json_each(e.value, '$.pictures') p
+          JOIN feedback_media m ON m.feedback = f.post AND m.media = p.value
+        WHERE c.post = OLD.hash AND json_extract(e.value, '$.hash') = OLD.hash AND json_extract(e.value, '$.depth') != 0
+          AND NOT EXISTS (SELECT 1 FROM json_each(f.conversation) o, json_each(o.value, '$.pictures') q
+            WHERE q.value = p.value AND NOT (json_extract(o.value, '$.hash') = OLD.hash AND json_extract(o.value, '$.depth') != 0)));
+      UPDATE feedback SET conversation = (
+        SELECT json_group_array(json(CASE WHEN json_extract(e.value, '$.hash') = OLD.hash AND json_extract(e.value, '$.depth') != 0
+          THEN json_set(e.value, '$.text', '', '$.pictures', json('[]'), '$.links', json('[]'), '$.gone', json('true')) ELSE e.value END))
+        FROM json_each(feedback.conversation) e)
+      WHERE post IN (SELECT feedback FROM feedback_posts WHERE post = OLD.hash);
+      DELETE FROM feedback_posts WHERE post = OLD.hash; END`),
+  ],
+  [
+    // Feedback replies (feedback.ts, replyToFeedback): the admin's one reply under a copy's post, posted
+    // as FEEDBACK_FID, kept here by its hash so a second is refused. Old versions never name it.
+    `ALTER TABLE feedback ADD COLUMN reply TEXT`,
+    // FEEDBACK_FID's posts under each post, so a read for an app that can't show them counts them out
+    // of `replies` with one probe a post. Only those posts are in it.
+    `CREATE INDEX posts_from_feedback ON posts (parent) WHERE fid = 0`,
+  ],
+  [
+    // The cap on notes about new posts (push.ts, withinCap): how many a device set to twice a day has
+    // been sent on cap_day, a day on its own clock.
+    `ALTER TABLE push_targets ADD COLUMN cap_day INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE push_targets ADD COLUMN cap_count INTEGER NOT NULL DEFAULT 0`,
+  ],
+  [
+    // Each read's tag follows only what it shows (store.ts, versionTag). Until November 28, 2026 any post
+    // or like moved everyone's feed, Activity, and stories at once, so on a busy day nearly every check
+    // was read in full, and one network's admin ran out of daily reads in a few hours.
+    //
+    // Stories move `stories`, not the version: no feed or thread shows them.
+    `DROP TRIGGER version_posts_added`,
+    `DROP TRIGGER version_posts_changed`,
+    `DROP TRIGGER version_posts_removed`,
+    `CREATE TRIGGER version_posts_added AFTER INSERT ON posts WHEN NEW.story = 0 BEGIN ${CHANGED}; END`,
+    `CREATE TRIGGER version_posts_changed AFTER UPDATE ON posts WHEN NEW.story = 0 BEGIN ${CHANGED}; END`,
+    `CREATE TRIGGER version_posts_removed AFTER DELETE ON posts WHEN OLD.story = 0 BEGIN ${CHANGED}; END`,
+    `CREATE TRIGGER stories_posts_added AFTER INSERT ON posts WHEN NEW.story = 1 BEGIN ${moved("stories")}; END`,
+    `CREATE TRIGGER stories_posts_changed AFTER UPDATE ON posts WHEN NEW.story = 1 BEGIN ${moved("stories")}; END`,
+    `CREATE TRIGGER stories_posts_removed AFTER DELETE ON posts WHEN OLD.story = 1 BEGIN ${moved("stories")}; END`,
+    // Names, pictures, joins, and leaving, for Activity and stories. The version still moves with them too.
+    ...[
+      ["people_added", "AFTER INSERT ON members"], ["people_removed", "AFTER DELETE ON members"],
+      ["people_changed", `AFTER UPDATE OF username, display_name, avatar_media, farcaster_media ON members WHEN OLD.username IS NOT NEW.username
+        OR OLD.display_name IS NOT NEW.display_name OR OLD.avatar_media IS NOT NEW.avatar_media OR OLD.farcaster_media IS NOT NEW.farcaster_media`],
+    ].map(([name, when]) => `CREATE TRIGGER ${name} ${when} BEGIN ${moved("people")}; END`),
+    // Each member's own counts: `activity`, and `stories` for views of their stories. A row a member who
+    // has read Activity or stories, made by that read; left when they go, so a rejoin carries on from it.
+    `CREATE TABLE member_versions (fid INTEGER PRIMARY KEY, activity INTEGER NOT NULL DEFAULT 0, stories INTEGER NOT NULL DEFAULT 0)`,
+    // A post's Activity moves for everyone it's listed for, and for its author, whose own likes and
+    // replies show in it. A post that is only the context above a mention (its parent) can lag by up to
+    // the hour the tag also carries. Story posts too: likes on stories are in Activity.
+    `CREATE TRIGGER activity_posts_added AFTER INSERT ON posts BEGIN ${activityOf("IN (NEW.fid, NEW.parent_fid)")}; END`,
+    `CREATE TRIGGER activity_posts_changed AFTER UPDATE ON posts BEGIN ${activityOfPost("NEW.hash", "NEW.fid", "NEW.parent_fid")}; END`,
+    `CREATE TRIGGER activity_posts_removed AFTER DELETE ON posts BEGIN ${activityOfPost("OLD.hash", "OLD.fid", "OLD.parent_fid")}; END`,
+    `CREATE TRIGGER activity_mentions_added AFTER INSERT ON mentions BEGIN ${activityOf("= NEW.fid")}; END`,
+    `CREATE TRIGGER activity_mentions_removed AFTER DELETE ON mentions BEGIN ${activityOf("= OLD.fid")}; END`,
+    `CREATE TRIGGER activity_quotes_added AFTER INSERT ON quotes BEGIN ${activityOf("= NEW.quoted_fid")}; END`,
+    `CREATE TRIGGER activity_quotes_removed AFTER DELETE ON quotes BEGIN ${activityOf("= OLD.quoted_fid")}; END`,
+    // The liker, whose Activity marks what they liked; the liked post's own count moves its post's Activity.
+    `CREATE TRIGGER activity_likes_added AFTER INSERT ON likes BEGIN ${activityOf("= NEW.fid")}; END`,
+    `CREATE TRIGGER activity_likes_removed AFTER DELETE ON likes BEGIN ${activityOf("= OLD.fid")}; END`,
+    `CREATE TRIGGER activity_previews_changed AFTER UPDATE ON post_links BEGIN
+      ${activityOfPost("NEW.post", "(SELECT fid FROM posts WHERE hash = NEW.post)", "(SELECT parent_fid FROM posts WHERE hash = NEW.post)")}; END`,
+    // Someone watching a story moves its author's count, for the views on their own.
+    `CREATE TRIGGER stories_views_added AFTER INSERT ON story_views BEGIN
+      UPDATE member_versions SET stories = stories + 1 WHERE stories % 2 = 0 AND fid = (SELECT fid FROM posts WHERE hash = NEW.post); END`,
+  ],
+  [
+    // Accounts the network keeps itself, with no Farcaster behind them (accounts.ts): `identity` is
+    // "network", `custody` is empty, and the member number in `fid` counts up from 1,000,000,000,000,
+    // far past any Farcaster ID, in `settings.next_member`.
+    //
+    // How a device key came to be trusted: "custody" for a Farcaster account's, which its custody
+    // address signed; "invite", the device that opened a network account; "passkey", a device its
+    // owner let in with one; "admin", one a welcome-back link let in.
+    `ALTER TABLE device_keys ADD COLUMN how TEXT NOT NULL DEFAULT 'custody'`,
+    // A username is one network account's whatever its case. Farcaster's follow the fname server, which
+    // can hand one from a member to another between two daily checks, so those aren't held to it.
+    `CREATE UNIQUE INDEX members_by_own_username ON members (username COLLATE NOCASE) WHERE identity = 'network'`,
+    // Whether a name is taken, by anyone, without reading every member.
+    `CREATE INDEX members_by_username ON members (username COLLATE NOCASE)`,
+    // A member's passkeys (passkeys.ts): the way onto a new device with no phrase and no mail. `id` is
+    // the credential's ID and `public_key` its P-256 key, both as the browser gave them, base64url and
+    // hex. `synced` is whether it said it had been copied to the person's other devices.
+    `CREATE TABLE passkeys (
+      id TEXT PRIMARY KEY, fid INTEGER NOT NULL, public_key TEXT NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0,
+      synced INTEGER NOT NULL DEFAULT 0, label TEXT, added INTEGER NOT NULL, used INTEGER)`,
+    `CREATE INDEX passkeys_by_fid ON passkeys (fid)`,
+    // A welcome-back link the admin made for a member (welcomeback.ts): `code` is the SHA-256 of the
+    // link's code, so the database alone lets nobody in. One a member; gone once it's used.
+    `CREATE TABLE welcome_back (code TEXT PRIMARY KEY, fid INTEGER NOT NULL, by INTEGER, created INTEGER NOT NULL, expires INTEGER NOT NULL)`,
+    `CREATE INDEX welcome_back_by_fid ON welcome_back (fid)`,
+  ],
+  [
+    // What a device the network took itself calls its key, such as "Chrome on Mac": a browser that joined
+    // by invite or signed in with a passkey. Shown to its member, who can end it from another device.
+    // Not `label`, which marks a browser a phone signed in by a scan and limits what its session may do.
+    `ALTER TABLE network_keys ADD COLUMN name TEXT`,
+  ],
+  [
+    // Each post's newest non-self like time, so Activity with likes reads liked posts straight from posts
+    // in order instead of scanning likes with a correlated subquery per row.
+    `ALTER TABLE posts ADD COLUMN last_like_time INTEGER`,
+    `UPDATE posts SET last_like_time = (SELECT MAX(l.time) FROM likes l WHERE l.post = posts.hash AND l.fid != posts.fid)`,
+    `CREATE INDEX posts_by_fid_last_like ON posts (fid, last_like_time DESC, hash DESC) WHERE last_like_time IS NOT NULL AND deleted IS NULL`,
+    `DROP TRIGGER likes_added`,
+    `DROP TRIGGER likes_removed`,
+    `CREATE TRIGGER likes_added AFTER INSERT ON likes BEGIN
+      UPDATE posts SET like_count = like_count + 1,
+        last_like_time = CASE WHEN NEW.fid != fid AND (last_like_time IS NULL OR NEW.time > last_like_time) THEN NEW.time ELSE last_like_time END
+        WHERE hash = NEW.post; END`,
+    `CREATE TRIGGER likes_removed AFTER DELETE ON likes BEGIN
+      UPDATE posts SET like_count = like_count - 1,
+        last_like_time = CASE WHEN OLD.fid != fid AND OLD.time >= COALESCE(last_like_time, 0)
+          THEN (SELECT l.time FROM likes l WHERE l.post = OLD.post AND l.fid != posts.fid ORDER BY l.time DESC LIMIT 1)
+          ELSE last_like_time END
+        WHERE hash = OLD.post; END`,
+    // Missing indexes for muted conversation branches, live story cap per author, hourly expiry, and feedback status.
+    `CREATE INDEX posts_by_fid_and_root ON posts (fid, root, hash) WHERE root IS NOT NULL`,
+    `CREATE INDEX posts_live_stories_by_fid ON posts (fid, time) WHERE story = 1 AND deleted IS NULL`,
+    `CREATE INDEX daily_counts_by_day ON daily_counts (day, kind)`,
+    `CREATE INDEX sessions_by_expires ON sessions (expires)`,
+    `CREATE INDEX feedback_by_status_saved ON feedback (status, saved DESC)`,
+    // Guard post triggers so binding active on insert, text-only embeds, and active/last_like_time-only updates skip extra work.
+    `DROP TRIGGER posts_active_post`,
+    `CREATE TRIGGER posts_active_post AFTER INSERT ON posts WHEN NEW.parent IS NULL AND NEW.active IS NULL
+      BEGIN UPDATE posts SET active = NEW.time WHERE hash = NEW.hash; END`,
+    `DROP TRIGGER posts_embeds_added`,
+    `CREATE TRIGGER posts_embeds_added AFTER INSERT ON posts WHEN NEW.embeds != '[]' BEGIN
+      INSERT OR IGNORE INTO post_media (post, media) SELECT NEW.hash, json_extract(value, '$.id') FROM json_each(NEW.embeds) WHERE json_extract(value, '$.kind') = 'image';
+      INSERT OR IGNORE INTO post_links (post, url) SELECT NEW.hash, json_extract(value, '$.url') FROM json_each(NEW.embeds) WHERE json_extract(value, '$.kind') = 'link'; END`,
+    `DROP TRIGGER activity_posts_changed`,
+    `CREATE TRIGGER activity_posts_changed AFTER UPDATE OF deleted, text, embeds, like_count, reply_count ON posts
+      WHEN OLD.deleted IS NOT NEW.deleted OR OLD.text IS NOT NEW.text OR OLD.embeds IS NOT NEW.embeds
+        OR OLD.like_count IS NOT NEW.like_count OR OLD.reply_count IS NOT NEW.reply_count
+      BEGIN ${activityOfPost("NEW.hash", "NEW.fid", "NEW.parent_fid")}; END`,
+    // GET /members also shows bio and role, so people's ETag moves when either changes.
+    `DROP TRIGGER people_changed`,
+    `CREATE TRIGGER people_changed AFTER UPDATE OF username, display_name, bio, role, avatar_media, farcaster_media ON members
+      WHEN OLD.username IS NOT NEW.username OR OLD.display_name IS NOT NEW.display_name
+        OR OLD.bio IS NOT NEW.bio OR OLD.role IS NOT NEW.role
+        OR OLD.avatar_media IS NOT NEW.avatar_media OR OLD.farcaster_media IS NOT NEW.farcaster_media
+      BEGIN ${moved("people")}; END`,
+  ],
+  [
+    // 37's index cost a write on every daily count and barely helped: the hourly delete still walks the
+    // 30 days of reads it keeps.
+    `DROP INDEX daily_counts_by_day`,
+    // Bios and roles move `profiles`, which only GET /members follows, so Activity and stories, which show
+    // neither, keep their tags. 37 had them move `people`, and the server undid that in memory, per isolate.
+    `DROP TRIGGER people_changed`,
+    `CREATE TRIGGER people_changed AFTER UPDATE OF username, display_name, avatar_media, farcaster_media ON members
+      WHEN OLD.username IS NOT NEW.username OR OLD.display_name IS NOT NEW.display_name
+        OR OLD.avatar_media IS NOT NEW.avatar_media OR OLD.farcaster_media IS NOT NEW.farcaster_media
+      BEGIN ${moved("people")}; END`,
+    `INSERT OR IGNORE INTO settings (key, value) VALUES ('profiles', '0')`,
+    `CREATE TRIGGER profiles_changed AFTER UPDATE OF bio, role ON members
+      WHEN OLD.bio IS NOT NEW.bio OR OLD.role IS NOT NEW.role
+      BEGIN ${moved("profiles")}; END`,
+  ],
+  [
+    // A reply to a story (docs/NETWORK.md, Stories): a post whose signed message quotes a live story. The
+    // story's hash and author are kept on the post, outside its embeds, so the reply outlives the story
+    // with only its mark. Its author hears of it in Activity, read newest first by posts_story_replies.
+    `ALTER TABLE posts ADD COLUMN story_reply TEXT`,
+    `ALTER TABLE posts ADD COLUMN story_reply_fid INTEGER`,
+    `CREATE INDEX posts_story_replies ON posts (story_reply_fid, time DESC, hash DESC) WHERE story_reply_fid IS NOT NULL AND deleted IS NULL`,
+    // The story's author's Activity moves when a reply comes, changes, or goes, as a post's author's does.
+    `DROP TRIGGER activity_posts_added`,
+    `CREATE TRIGGER activity_posts_added AFTER INSERT ON posts BEGIN ${activityOf("IN (NEW.fid, NEW.parent_fid, NEW.story_reply_fid)")}; END`,
+    `DROP TRIGGER activity_posts_changed`,
+    `CREATE TRIGGER activity_posts_changed AFTER UPDATE OF deleted, text, embeds, like_count, reply_count ON posts
+      WHEN OLD.deleted IS NOT NEW.deleted OR OLD.text IS NOT NEW.text OR OLD.embeds IS NOT NEW.embeds
+        OR OLD.like_count IS NOT NEW.like_count OR OLD.reply_count IS NOT NEW.reply_count
+      BEGIN ${activityOfPost("NEW.hash", "NEW.fid", "NEW.parent_fid")}; ${activityOf("= NEW.story_reply_fid")}; END`,
+    `DROP TRIGGER activity_posts_removed`,
+    `CREATE TRIGGER activity_posts_removed AFTER DELETE ON posts BEGIN ${activityOfPost("OLD.hash", "OLD.fid", "OLD.parent_fid")}; ${activityOf("= OLD.story_reply_fid")}; END`,
+  ],
+  [
+    // Which app a session's device last said it runs (appversion.ts, appOf): "iphone", "iphone-old" for an
+    // iPhone build that doesn't know a network can leave Farcaster, or "mac". Null for the web app and
+    // scripts. The admin pages' Members show who would be told to update once the network leaves.
+    `ALTER TABLE sessions ADD COLUMN app TEXT`,
+  ],
+  [
+    // A reply to a story goes when the story does, with every reply under it (docs/NETWORK.md, Stories;
+    // the owner, November 30, 2026, after a member asked whether it did). `ends` is the story's time plus a
+    // day (STORY_SECONDS), set when the reply goes in and copied to each reply in its conversation; the
+    // hourly job deletes what has ended (stories.ts, expireStoryReplies), read by posts_ending.
+    `ALTER TABLE posts ADD COLUMN ends INTEGER`,
+    `CREATE INDEX posts_ending ON posts (ends) WHERE ends IS NOT NULL`,
+    // Replies to stories still live end with them. Older ones, whose story has gone, stay as they were.
+    `UPDATE posts SET ends = (SELECT s.time + 86400 FROM posts s WHERE s.hash = posts.story_reply AND s.story = 1 AND s.deleted IS NULL)
+      WHERE story_reply IS NOT NULL`,
+    `UPDATE posts SET ends = (SELECT r.ends FROM posts r WHERE r.hash = posts.root)
+      WHERE root IN (SELECT hash FROM posts WHERE story_reply IS NOT NULL AND ends IS NOT NULL)`,
+  ],
+  [
+    // The Lobby (lobby.ts): lines kept an hour, and who has the room open. Made on every network, used
+    // only with LOBBY=on. Lines go with their member (deletion.ts, removalStatements).
+    `CREATE TABLE lobby (id INTEGER PRIMARY KEY AUTOINCREMENT, fid INTEGER NOT NULL, time INTEGER NOT NULL, text TEXT NOT NULL)`,
+    `CREATE INDEX lobby_by_time ON lobby (time)`,
+    `CREATE INDEX lobby_by_fid ON lobby (fid)`,
+    `CREATE TABLE lobby_here (fid INTEGER PRIMARY KEY, seen INTEGER NOT NULL)`,
+    `CREATE INDEX lobby_here_by_seen ON lobby_here (seen)`,
+  ],
+  [
+    // The admin, as `settings.admin_fid`, for a network an older deploy ran by ADMIN_FID, which this
+    // server no longer reads (design/relaunch-plan.md, A6). That deploy stored "admin" as the role of
+    // the member ADMIN_FID named when they joined, and nobody else's, so the newest such member is the
+    // admin. A network claimed with ADMIN_CODE has `admin_fid` already, and keeps it. One whose ADMIN_FID
+    // moved to someone who had already joined has no member stored as its admin now: it gets the old
+    // one, and its operator sets `admin_fid` by hand.
+    `INSERT OR IGNORE INTO settings (key, value)
+      SELECT 'admin_fid', CAST(fid AS TEXT) FROM members WHERE role = 'admin' ORDER BY joined DESC, fid DESC LIMIT 1`,
+  ],
+  [
+    // Leaving Farcaster, for any network still on it when this server first runs: it checks nothing
+    // against Optimism any more, so a member who came with Farcaster has nothing behind them but this
+    // network's word, as an account it keeps does. The same as the admin pages' Leave Farcaster did
+    // until December 2026 (leaving.ts): the setting first, then the rows, the copy of each member's
+    // Farcaster picture becoming the picture they chose. Nothing, not even the setting, on a network
+    // with no member still on Farcaster: one that already left, or never had any.
+    ...((still) => [
+      `INSERT OR IGNORE INTO settings (key, value) SELECT 'left_farcaster', strftime('%s', 'now') WHERE ${still}`,
+      `INSERT INTO admin_log (time, admin, action, detail)
+        SELECT CAST(strftime('%s', 'now') AS INTEGER), NULL, 'left Farcaster', '{"by":"the server, as it moved off Farcaster"}' WHERE ${still}`,
+      // Requests were Farcaster accounts asking in; invites are the way in now.
+      `UPDATE join_requests SET status = 'refused' WHERE status = 'pending' AND ${still}`,
+      `INSERT INTO settings (key, value) SELECT 'admit_follows', 'off' WHERE ${still} ON CONFLICT (key) DO UPDATE SET value = 'off'`,
+      // A network account's name is its own whatever its case (members_by_own_username). Farcaster's
+      // followed the fname server, which could hand one name between two members before the daily check
+      // caught up. Leave Farcaster refused to go on then; here the member who had it first keeps it, and
+      // the other shows by number until they choose another.
+      `UPDATE members SET username = NULL WHERE identity = 'farcaster' AND username IS NOT NULL AND EXISTS (
+        SELECT 1 FROM members other WHERE other.fid != members.fid AND other.username = members.username COLLATE NOCASE
+          AND (other.identity = 'network' OR other.joined < members.joined OR (other.joined = members.joined AND other.fid < members.fid)))`,
+      `UPDATE members SET avatar_media = farcaster_media WHERE identity = 'farcaster' AND avatar_media IS NULL AND farcaster_media IS NOT NULL`,
+      `UPDATE members SET identity = 'network' WHERE identity = 'farcaster'`,
+    ])("EXISTS (SELECT 1 FROM members WHERE identity = 'farcaster')"),
   ],
 ];

@@ -42,7 +42,7 @@ struct DebugOutcome: Sendable {
 /// each group on one line, then the launch log's notable events.
 enum DebugReport {
     struct Header: Sendable {
-        /// The network's name, or Farcaster.
+        /// The network's name.
         let place: String
         /// Such as "Fatline 0.1.1 (16)".
         let build: String
@@ -60,7 +60,7 @@ enum DebugReport {
     static func text(header: Header, groups: [String], checks: [DebugCheck], extra: [String] = [], log: [String]) -> String {
         let problems = checks.filter { $0.state == .failed }
         var lines = ["Fatline report · \(header.place)"]
-        lines.append([header.build, header.system, header.fid.map { "Farcaster ID \($0)" }].compactMap(\.self).joined(separator: " · "))
+        lines.append([header.build, header.system, header.fid.map { "Member \($0)" }].compactMap(\.self).joined(separator: " · "))
         lines.append(header.time.formatted(date: .abbreviated, time: .shortened)
                      + (header.updatedFrom.map { " · first launch after build \($0)" } ?? ""))
         lines.append("\(summary(problems: problems.count)) · \(count(checks.count)) · \(String(format: "%.1f", header.seconds)) s")
@@ -94,7 +94,7 @@ enum DebugReport {
     }
 }
 
-/// Debug's checks for one place in the app: a network, or Farcaster, never both. They only read:
+/// Debug's checks for one network. They only read:
 /// nothing posts, likes, deletes, or changes a setting, and the pictures they fetch leave the cache
 /// as it was.
 @MainActor
@@ -102,14 +102,12 @@ enum DebugReport {
 final class CheckRun {
     enum Target {
         case network(host: String, model: NetworkModel)
-        case farcaster(model: FeedModel, keyNotice: String?)
     }
 
     private enum Step {
         case connection, lowPower, storage
-        case keychain, membership, feedFile, imageCache
-        case answers, clock, signedIn, info, feed, members, activity, noStuckRead
-        case farcasterFeed, postingKey
+        case keychain, membership, imageCache
+        case answers, clock, signedIn, info, feed, signatures, members, activity, noStuckRead
         case cachedPictures, freshPictures, feedPictures
     }
 
@@ -132,7 +130,6 @@ final class CheckRun {
         let name: String
         switch target {
         case .network(let host, let model): name = model.memberships.first { $0.host == host }?.title ?? host
-        case .farcaster: name = "Farcaster"
         }
         self.target = target
         place = name
@@ -160,33 +157,23 @@ final class CheckRun {
     var report: String {
         let system = ProcessInfo.processInfo.operatingSystemVersion
         let header = DebugReport.Header(
-            place: place, build: FeedModel.versionLine, system: "\(Platform.systemName) \(system.majorVersion).\(system.minorVersion)",
+            place: place, build: Platform.versionLine, system: "\(Platform.systemName) \(system.majorVersion).\(system.minorVersion)",
             fid: fid, time: finishedAt ?? .now, updatedFrom: LaunchLog.updatedFrom, seconds: seconds
         )
-        return DebugReport.text(header: header, groups: groups, checks: checks, extra: extraLines, log: LaunchLog.reportLines(scope: scope))
+        return DebugReport.text(header: header, groups: groups, checks: checks, extra: [], log: LaunchLog.reportLines(scope: scope))
     }
 
     /// The Launch Log's scope for this place.
     var scope: String {
         switch target {
         case .network(let host, _): host
-        case .farcaster: LaunchLog.farcaster
         }
     }
 
     private var fid: UInt64? {
         switch target {
         case .network(let host, let model): model.memberships.first { $0.host == host }?.fid
-        case .farcaster(let model, _): model.ownFID
         }
-    }
-
-    /// Farcaster's last few feed reads, which Copy Diagnostics used to give.
-    private var extraLines: [String] {
-        guard case .farcaster(let model, _) = target else { return [] }
-        let lines = model.diagnostics.split(separator: "\n").map(String.init)
-        guard let index = lines.firstIndex(where: { $0.hasPrefix("Refreshes") }) else { return [] }
-        return ["Recent feed reads"] + lines[(index + 1)...].prefix(3)
     }
 
     private static func plan(for target: Target) -> [(group: Int, title: String, step: Step)] {
@@ -198,14 +185,8 @@ final class CheckRun {
             return phone + [
                 (1, "Keychain", .keychain), (1, "Membership", .membership), (1, "Image cache", .imageCache),
                 (2, "Answers", .answers), (2, "Clock", .clock), (2, "Signed in", .signedIn), (2, "Network", .info),
-                (2, "Feed", .feed), (2, "Members", .members), (2, "Activity", .activity), (2, "No read stuck", .noStuckRead),
-                (2, "Pictures from the cache", .cachedPictures), (2, "Pictures fetched fresh", .freshPictures),
-                (2, "Pictures in the feed", .feedPictures),
-            ]
-        case .farcaster:
-            return phone + [
-                (1, "Keychain", .keychain), (1, "Feed file", .feedFile), (1, "Image cache", .imageCache),
-                (2, "Feed", .farcasterFeed), (2, "Posting key", .postingKey),
+                (2, "Feed", .feed), (2, "Signatures", .signatures), (2, "Members", .members), (2, "Activity", .activity),
+                (2, "No read stuck", .noStuckRead),
                 (2, "Pictures from the cache", .cachedPictures), (2, "Pictures fetched fresh", .freshPictures),
                 (2, "Pictures in the feed", .feedPictures),
             ]
@@ -258,8 +239,6 @@ final class CheckRun {
             return keychain()
         case .membership:
             return membership()
-        case .feedFile:
-            return feedFile()
         case .imageCache:
             let bytes = CastImages.cacheBytes
             return .pass(bytes == 0 ? "Empty" : ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
@@ -279,6 +258,8 @@ final class CheckRun {
                 self.feed = posts
                 return posts.count == 1 ? "1 post" : "\(posts.count) posts"
             }
+        case .signatures:
+            return await signatures()
         case .members:
             return await read { try await $0.members() } describe: { members in
                 self.memberList = members
@@ -292,17 +273,6 @@ final class CheckRun {
                 return .fail("A read has been loading for \(Int(Date.now.timeIntervalSince(started))) s")
             }
             return .pass("None")
-        case .farcasterFeed:
-            guard case .farcaster(let model, _) = target else { return .skip("") }
-            if let problem = model.problem { return .fail("\(problem)") }
-            guard let checked = model.lastChecked else { return .fail("Not read yet") }
-            let minutes = Int(Date.now.timeIntervalSince(checked) / 60)
-            let text = minutes < 1 ? "Read just now" : "Read \(minutes) min ago"
-            return minutes <= 15 ? .pass(text) : .fail(text)
-        case .postingKey:
-            guard case .farcaster(_, let keyNotice) = target else { return .skip("") }
-            if let keyNotice { return .fail(keyNotice) }
-            return .pass("Active")
         case .cachedPictures:
             return await cachedPictures()
         case .freshPictures:
@@ -346,20 +316,11 @@ final class CheckRun {
         }
     }
 
-    private func feedFile() -> DebugOutcome {
-        guard case .farcaster(let model, _) = target, let fid = model.ownFID else { return .skip("") }
-        let file = PostingSession.accountFolder(fid).appending(path: "feed.json")
-        guard let data = try? Data(contentsOf: file) else { return .pass("None saved yet") }
-        let size = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
-        guard (try? JSONSerialization.jsonObject(with: data)) != nil else { return .fail("\(size), unreadable") }
-        return .pass("\(size), \(model.casts.count) casts")
-    }
-
     private func answers() async -> DebugOutcome {
         guard case .network(let host, _) = target else { return .skip("") }
         var request = URLRequest(url: NetworkMessages.origin(host).appending(path: "api/v1"),
                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue(NetworkClient.appHeader, forHTTPHeaderField: "fatline-app")
+        NetworkClient.identify(&request)
         let start = Date.now
         do {
             let (_, response) = try await HTTP.loadResponse(request)
@@ -381,6 +342,26 @@ final class CheckRun {
             let expires = model.memberships.first { $0.host == host }?.expires
             let until = expires.map { Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .shortened) }
             return .pass(until.map { "Session until \($0)" } ?? "Signed in", Self.milliseconds(since: start))
+        } catch {
+            return .fail(error.localizedDescription, Self.milliseconds(since: start))
+        }
+    }
+
+    /// The feed's posts checked against their authors' signatures and keys, as iPhone's feed checks them
+    /// (NetworkSignatures). A key that couldn't be checked, such as with the network out of reach, is said.
+    private func signatures() async -> DebugOutcome {
+        guard case .network(let host, let model) = target else { return .skip("") }
+        guard let posts = feed?.filter({ !$0.deleted }), !posts.isEmpty else { return .skip(feed == nil ? "Needs the feed" : "No posts") }
+        let start = Date.now
+        do {
+            let check = try await model.withClient(host) { await NetworkSignatures.shared.check(posts, client: $0) }
+            let time = Self.milliseconds(since: start)
+            let quotes = check.quotes.isEmpty ? "" : ", \(check.quotes.count) quoted"
+            if !check.posts.isEmpty || !check.quotes.isEmpty {
+                return .fail("\(check.posts.count) of \(posts.count) don’t check out\(quotes)", time)
+            }
+            if !check.unchecked.isEmpty { return .fail("\(check.unchecked.count) of \(posts.count) not checked yet", time) }
+            return .pass(posts.count == 1 ? "1 post checks out" : "All \(posts.count) check out", time)
         } catch {
             return .fail(error.localizedDescription, Self.milliseconds(since: start))
         }
@@ -447,9 +428,6 @@ final class CheckRun {
             for member in memberList ?? [] {
                 if let avatar = member.avatar, let url = FeedCast.networkMediaURL(avatar, host: host) { links.append(url) }
             }
-        case .farcaster(let model, _):
-            for cast in model.casts { links += cast.imageURLs }
-            for cast in model.casts { if let avatar = cast.avatarURL { links.append(avatar) } }
         }
         var seen = Set<URL>()
         return Array(links.filter { seen.insert($0).inserted }.prefix(3))

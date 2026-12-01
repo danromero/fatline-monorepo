@@ -41,7 +41,7 @@ final class NetworkLikesTests: XCTestCase {
         XCTAssertEqual(item.count, 5)
         XCTAssertEqual(item.when, 500, "a like is placed by its newest like, not the post's time")
         XCTAssertEqual(read.items[1].when, 400)
-        XCTAssertEqual(item.threadRoot.hash, "0xa")
+        XCTAssertEqual(item.post.hash, "0xa", "a like's row opens the post that was liked")
     }
 
     func testALikePastWhatANetworkCanSendIsDroppedAndTheRestStay() async throws {
@@ -70,6 +70,14 @@ final class NetworkLikesTests: XCTestCase {
 
     private func header(_ names: [String], count: Int, reply: Bool = false) -> String {
         NetworkLikeRow.header(names: names, count: count, reply: reply).map(\.text).joined()
+    }
+
+    func testJoinsNameThePeopleTheSameWay() {
+        let line = { (names: [String]) in NetworkLikeRow.joined(names: names).map(\.text).joined() }
+        XCTAssertEqual(line(["sam"]), "sam joined")
+        XCTAssertEqual(line(["ava", "jules"]), "ava and jules joined")
+        XCTAssertEqual(line(["ava", "jules", "theo"]), "ava, jules, and theo joined")
+        XCTAssertEqual(line(["ava", "jules", "theo", "noor"]), "ava, jules, and 2 others joined")
     }
 
     func testTheHeaderNamesUpToThreeAndCountsTheRest() {
@@ -116,6 +124,12 @@ final class NetworkLikesTests: XCTestCase {
                        "Garden cleanup Sunday at 9.")
         XCTAssertEqual(NetworkLikeRow.caption(of: try decoded(post("0x4", text: "", embeds: [picture, link])), pictureShown: true),
                        "example.com/rakes")
+        // A reply's, mention's or quote's pictures show in full, so the same holds for them.
+        let quote = #"{"type":"post","hash":"0xq","post":{"hash":"0xq","fid":4,"text":"Rakes are in the shed"}}"#
+        XCTAssertEqual(NetworkLikeRow.caption(of: try decoded(post("0x5", text: "", embeds: [quote])), pictureShown: false), "Quoted post")
+        XCTAssertNil(NetworkLikeRow.caption(of: try decoded(post("0x6", text: "", embeds: [quote, picture])), pictureShown: true),
+                     "its pictures say it, as on the web")
+        XCTAssertEqual(NetworkLikeRow.caption(of: try decoded(post("0x7", text: "", parent: "0xa")), pictureShown: false), "Reply")
     }
 
     func testAPostsPicturesKeepTheirShapes() {

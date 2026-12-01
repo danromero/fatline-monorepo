@@ -1,9 +1,9 @@
 import CryptoKit
 import Foundation
 
-/// The relay at `push.fatline.tech` that passes networks' sealed notes to Apple (push/README.md). The
+/// The relay at `push.fatline.tech` that passes networks' sealed notes to Apple. The
 /// phone gives it the device token once per network and gets back a random handle and its secret; the
-/// network only ever learns the handle. design/push-notifications-plan.md, "How it travels".
+/// network only ever learns the handle. docs/NETWORK.md, Notifications.
 struct PushRelay: Sendable {
     typealias Transport = NetworkClient.Transport
 

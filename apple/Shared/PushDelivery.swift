@@ -2,17 +2,22 @@ import Foundation
 
 // What happens to a push between Apple and the screen: the notification extension opens the sealed
 // note and writes the words, the badge counts replies and mentions, and a tap opens the right screen.
-// The extension compiles this file too. design/push-notifications-plan.md, "What notifies" and Phase 3.
+// The extension compiles this file too. docs/NETWORK.md, Who hears what.
 
 /// What the notification extension shows for a push from the relay, which carries the handle as `h`
 /// and the sealed note as `s`. Anything that doesn't open shows the relay's own fallback words.
 struct PushDelivery: Equatable, Sendable {
     let title: String
+    var subtitle = ""
     let body: String
     /// Stacks a network's notifications together: its host.
     let thread: String?
     /// Where a tap goes, written into the notification by the extension.
     let tap: PushTap?
+    /// Who did it, when one person did: iOS shows their face where the app's icon would be.
+    var person: PushPerson?
+    /// The post's first picture at the network, for the notification to carry.
+    var picture: URL?
 
     /// Replies and mentions count on the badge; new posts and the network's own news don't.
     var countsOnBadge: Bool { tap?.kind == .reply || tap?.kind == .mention }
@@ -24,9 +29,41 @@ struct PushDelivery: Equatable, Sendable {
               let target = targets.first(where: { $0.handle.handle == handle }),
               let note = PushNote.open(sealed, key: target.symmetricKey) else { return .fallback }
         let words = note.words(network: target.name)
-        return PushDelivery(title: words.title, body: words.body, thread: target.host,
-                            tap: PushTap(host: target.host, kind: note.kind, post: note.post, thread: note.thread, count: note.count))
+        let person = note.isFromOnePerson
+            ? PushPerson(id: "\(target.host)/\(note.fid)", host: target.host, name: note.username, isFeedback: note.fid == PushNote.feedbackFID,
+                         face: link(note.face, host: target.host), conversation: "\(target.host)/\(note.thread ?? "")")
+            : nil
+        return PushDelivery(title: words.title, subtitle: words.subtitle, body: words.body, thread: target.host,
+                            tap: PushTap(host: target.host, kind: note.kind, post: note.post, thread: note.thread, count: note.count),
+                            person: person, picture: person == nil ? nil : link(note.picture, host: target.host))
     }
+
+    /// A note's path at the network this device saved, over HTTPS. A Debug build's local network is HTTP,
+    /// as `NetworkMessages.origin` has it, which the extension doesn't build with.
+    private static func link(_ path: String?, host: String) -> URL? {
+        guard let path else { return nil }
+        let local = host == "localhost" || host.hasPrefix("localhost:") || host == "127.0.0.1" || host.hasPrefix("127.0.0.1:")
+        return URL(string: "\(local ? "http" : "https")://\(host)\(path)")
+    }
+}
+
+/// Who a notification is from, as iOS's communication notifications want them.
+struct PushPerson: Equatable, Sendable {
+    /// The network's host and the FID: one person in one network.
+    let id: String
+    /// The network they did it in, which the notification shows as the group.
+    let host: String
+    /// Their username, or `!` and their FID.
+    let name: String
+    /// Feedback, whose face is the app's speech bubble.
+    let isFeedback: Bool
+    /// Their picture at the network. Without one, or when it doesn't load, their initials stand in.
+    let face: URL?
+    /// The network's host and the post the note belongs to, which iOS groups a conversation by.
+    let conversation: String
+
+    /// As `CastAvatar` writes them: the name's first two letters.
+    var initials: String { String(name.filter(\.isLetter).prefix(2)).uppercased() }
 }
 
 /// Where a tapped notification goes. The extension writes it under one key, from the target it opened
@@ -61,7 +98,7 @@ struct PushTap: Equatable, Hashable, Sendable {
         case .post:
             guard count == 1, let thread else { return .feed }
             return .thread(thread, lit: nil)
-        case .approved, .test:
+        case .approved, .joined, .test:
             return .feed
         case .request, .report:
             return .manage
@@ -130,5 +167,4 @@ struct PushBadge {
         return counts.values.reduce(0, +)
     }
 
-    func clearAll() { defaults.removeObject(forKey: Self.key) }
 }

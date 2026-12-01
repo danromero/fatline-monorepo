@@ -84,20 +84,12 @@ final class NetworkPreviewsTests: XCTestCase {
                                   ["url": "https://b.example/two", "description": "Second"]])
     }
 
-    func testTheFarcasterPictureIsAnUpload() async throws {
-        let server = Server()
-        server.answer("PATCH /api/v1/me", 200, member)
-        let you = try await client(server).setFarcasterPicture("pic1")
-        XCTAssertEqual(you.fid, 3)
-        XCTAssertEqual(server.body(0) as? [String: String], ["farcasterPicture": "pic1"])
-    }
-
     func testAJoinCarriesNoPicture() async throws {
         let server = Server()
         server.answer("POST /api/v1/join", 200, #"{"status":"pending"}"#)
         let device = NetworkDevice(fid: 3, custody: "0x0000000000000000000000000000000000000003",
                                    key: Curve25519.Signing.PrivateKey().rawRepresentation, issuedAt: 1, signature: "0x01")
-        let membership = try await NetworkClient.join(host: "pine.example", device: device, invite: "CODE", transport: server.transport)
+        let membership = try await NetworkClient.joinTellingPush(host: "pine.example", device: device, invite: "CODE", push: nil, transport: server.transport).membership
         XCTAssertEqual(membership.status, .pending)
         let body = try XCTUnwrap(server.body(0))
         XCTAssertEqual(body["invite"] as? String, "CODE")
@@ -146,24 +138,6 @@ final class NetworkPreviewsTests: XCTestCase {
         await NetworkPreviews.send(links: ["https://a.example/one"], hash: "0xabc", client: client(refusing),
                                    read: { _ in LinkPreview(title: "One") })
         XCTAssertEqual(refusing.routes, ["PUT /api/v1/posts/0xabc/previews"])
-    }
-
-    func testTheFarcasterPictureIsDownloadedThenUploaded() async throws {
-        let server = Server()
-        server.answer("POST /api/v1/media", 200, #"{"id":"pic1","url":"https://pine.example/m/pic1","width":40,"height":30}"#)
-        server.answer("PATCH /api/v1/me", 200, member)
-        let picture = picture()
-        let you = await NetworkPreviews.sendFarcasterPicture("https://imagedelivery.example/me.png", client: client(server),
-                                                             download: { _ in picture })
-        XCTAssertEqual(you?.fid, 3)
-        XCTAssertEqual(server.routes, ["POST /api/v1/media", "PATCH /api/v1/me"])
-        XCTAssertEqual(server.body(1) as? [String: String], ["farcasterPicture": "pic1"])
-
-        let unreadable = Server()
-        let nobody = await NetworkPreviews.sendFarcasterPicture("https://imagedelivery.example/me.png", client: client(unreadable),
-                                                                download: { _ in nil })
-        XCTAssertNil(nobody)
-        XCTAssertEqual(unreadable.routes, [], "no picture, nothing sent")
     }
 
     // MARK: Reading the page

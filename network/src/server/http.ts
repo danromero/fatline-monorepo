@@ -1,4 +1,4 @@
-import { byteLength, characterCount, hidesText } from "../protocol/text.ts";
+import { byteLength, characterCount, hidesText, MAX_CHARACTERS, MAX_TEXT_BYTES } from "../protocol/text.ts";
 
 /** Answers and errors, in the shape docs/NETWORK.md gives. */
 
@@ -39,14 +39,29 @@ const PROBLEMS = {
   "daily-limit": [429, "That's a lot for one day. Try again tomorrow."],
   "hidden-text": [400, "That has invisible characters, or ones that reverse text."],
   "no-person": [404, "No such person."],
-  "no-request": [404, "Nobody with that FID has asked to join."],
   "no-member": [404, "No such member."],
   "not-the-admin": [400, "You can't remove the person who runs this network."],
   "code-exists": [400, "That code already exists."],
   "no-code": [404, "No such invite code."],
+  "invite-for-someone-else": [403, "This invite is for someone else."],
+  "invite-for-gone": [400, "An invite is for whoever has it now. Say who it's for in its note."],
+  "admin-needs-link": [400, "Make yourself a welcome-back link that signs you out, so you have a way back in."],
+  "invite-used": [404, "This invite was already used."],
+  "invite-expired": [404, "This invite expired."],
   "no-report": [404, "No such report."],
   "no-post": [404, "No such post."],
+  "no-feedback": [404, "That feedback isn't here any more."],
+  "bad-tag": [400, "Pick Bug, Idea, Other, or None."],
+  "note-too-long": [400, "A note is at most 300 characters."],
+  "empty-reply": [400, "Write the reply first."],
+  "reply-too-long": [400, "A reply is at most 280 characters."],
+  "already-replied": [409, "That feedback already has its reply."],
+  "no-key": [404, "No post here was signed with that key."],
+  "not-linked": [404, "No device has approved this browser yet."],
+  "no-own-key": [404, "That isn't one of your keys here."],
   "name-too-long": [400, "A name is at most 64 characters."],
+  "confirm-name": [400, "Type the network's name to delete every post."],
+  "left-farcaster": [403, "This network has left Farcaster, so a recovery phrase doesn't sign in here. Sign in with your passkey, or ask the admin for a welcome-back link."],
   "no-storage": [400, "This network has nowhere to keep pictures."],
   "no-picture": [400, "Choose a picture first."],
   "picture-too-large": [400, "That picture is over 2 MB."],
@@ -55,8 +70,7 @@ const PROBLEMS = {
   "picture-too-wide": [400, "Pictures can be at most 4,096 pixels on a side."],
   "gif-too-wide": [400, "GIFs can be at most 1,280 pixels on a side."],
   "gif-too-long": [400, "That GIF has too many frames for its size."],
-  "no-hub": [400, "This network has no Farcaster hub to ask."],
-  "hub-failed": [502, "Farcaster didn't answer. Check HUB_URL and HUB_API_KEY, then try again."],
+  "avatar-gif-too-large": [400, "A GIF for your picture can be at most 1 MB."],
   "unknown-relay": [400, "This network doesn't send notifications through that relay."],
   "no-push": [404, "This network has nowhere to send this device's notifications."],
 } as const satisfies Record<string, readonly [number, string]>;
@@ -87,11 +101,9 @@ export function decodePart(text: string): string | null {
   }
 }
 
-export async function readBytes(request: Request, limit: number): Promise<Uint8Array> {
-  const declared = Number(request.headers.get("content-length") ?? 0);
-  if (declared > limit) throw new HttpError(413, "Too large.");
-  if (!request.body) return new Uint8Array();
-  const reader = request.body.getReader();
+/** All of a stream, or null once it runs past `limit` bytes. */
+export async function readLimited(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array | null> {
+  const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
@@ -100,7 +112,7 @@ export async function readBytes(request: Request, limit: number): Promise<Uint8A
     total += value.length;
     if (total > limit) {
       await reader.cancel();
-      throw new HttpError(413, "Too large.");
+      return null;
     }
     chunks.push(value);
   }
@@ -110,6 +122,15 @@ export async function readBytes(request: Request, limit: number): Promise<Uint8A
     bytes.set(chunk, at);
     at += chunk.length;
   }
+  return bytes;
+}
+
+export async function readBytes(request: Request, limit: number): Promise<Uint8Array> {
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (declared > limit) throw new HttpError(413, "Too large.");
+  if (!request.body) return new Uint8Array();
+  const bytes = await readLimited(request.body, limit);
+  if (!bytes) throw new HttpError(413, "Too large.");
   return bytes;
 }
 
@@ -131,6 +152,21 @@ export function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** Text made safe to put in a page. */
+export const escape = (text: unknown) =>
+  String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+
+const scriptHashes = new Map<string, Promise<string>>();
+/** An inline script's SHA-256, as a page's CSP names it. Worked out once per script. */
+export function hashOfScript(script: string): Promise<string> {
+  let hash = scriptHashes.get(script);
+  if (!hash) {
+    hash = crypto.subtle.digest("SHA-256", new TextEncoder().encode(script)).then((digest) => base64(new Uint8Array(digest)));
+    scriptHashes.set(script, hash);
+  }
+  return hash;
+}
+
 export function base64url(bytes: Uint8Array): string {
   return base64(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
@@ -150,8 +186,6 @@ export async function sha256Hex(text: string): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export const now = () => Math.floor(Date.now() / 1000);
-
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /**
@@ -164,6 +198,10 @@ export const TEXT = {
   bio: { label: "A bio", characters: 160, units: 1000, lineBreaks: true },
   note: { label: "A note", characters: 280, units: 2000, bytes: 1024, lineBreaks: true },
   networkName: { label: "A name", characters: 64, units: 64, lineBreaks: false, tooLong: "name-too-long" },
+  inviteNote: { label: "Who it's for", characters: 40, units: 200, lineBreaks: false },
+  feedbackNote: { label: "A note", characters: 300, units: 1200, lineBreaks: false, tooLong: "note-too-long" },
+  /** The admin's reply to feedback (feedback.ts), a post's length. */
+  feedbackReply: { label: "A reply", characters: MAX_CHARACTERS, units: 2000, bytes: MAX_TEXT_BYTES, lineBreaks: true, tooLong: "reply-too-long" },
   previewTitle: { label: "A preview's title", characters: 300, units: 1200, lineBreaks: false },
   previewDescription: { label: "A preview's description", characters: 300, units: 1200, lineBreaks: false },
 } as const satisfies Record<string, TextKind>;

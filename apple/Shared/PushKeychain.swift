@@ -5,7 +5,7 @@ import Security
 /// access group, so the notification extension can open notes with the keys. It's readable once the
 /// phone has been unlocked after a restart (`AfterFirstUnlockThisDeviceOnly`), so notes open on a locked
 /// phone, and it never leaves this device. A Debug profile keeps its own item, and the extension looks
-/// through all of them. The extension compiles this file too. design/push-notifications-plan.md, Phase 3.
+/// through all of them. The extension compiles this file too.
 struct PushKeychain: Sendable {
     static let service = "Fatline push"
     static let account = "push-keys-v1"

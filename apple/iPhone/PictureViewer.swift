@@ -10,6 +10,7 @@ struct PictureViewer: View {
     @Binding var index: Int
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.screenshotRule) private var screenshotRule
     @State private var chromeHidden = false
     /// The sharpest copy of each picture so far, for Share.
     @State private var loaded: [Int: CGImage] = [:]
@@ -47,7 +48,8 @@ struct PictureViewer: View {
                     .glassCircle()
                     .accessibilityIdentifier("picture-close")
                     Spacer()
-                    share
+                    // A network that leaves its posts out of screenshots doesn't hand out the picture either.
+                    if screenshotRule != .posts { share }
                 }
                 .padding(.horizontal, FatlineStyle.gutter)
                 .transition(.opacity)
@@ -56,6 +58,8 @@ struct PictureViewer: View {
         // Dark glass on the buttons over the black, whatever the app's appearance. Not a preferred
         // color scheme, which would turn the feed dark behind the viewer too.
         .environment(\.colorScheme, .dark)
+        // A network's pictures are its posts.
+        .screenshotHiddenScreen()
         .statusBarHidden(chromeHidden)
         .persistentSystemOverlays(chromeHidden ? .hidden : .automatic)
         .accessibilityAction(.escape) { dismiss() }
@@ -101,7 +105,7 @@ private extension View {
     }
 }
 
-/// One picture: the feed's copy at once, then a sharper one for zooming in.
+/// One picture: the feed's copy at once, whichever size the feed kept, then a sharper one for zooming in.
 private struct PicturePage: View {
     let url: URL
     let label: String
@@ -109,13 +113,17 @@ private struct PicturePage: View {
     let onLoad: (CGImage) -> Void
     let onZoom: (Bool) -> Void
 
-    @State private var sharp: CGImage?
+    @State private var sharp: (identity: String, image: CGImage)?
     @State private var failed = false
 
     var body: some View {
-        let image = sharp
-            ?? CastImages.cached(url, maxPixels: CastImages.viewerPicturePixels)
-            ?? CastImages.cached(url, maxPixels: CastImages.feedPicturePixels)
+        let identity = CastImages.identity(url)
+        let viewerCached = CastImages.cached(url, maxPixels: CastImages.viewerPicturePixels)
+        let feedCached = CastImages.cached(url, maxPixels: CastImages.feedPicturePixels)
+        let image = sharp.flatMap { $0.identity == identity ? $0.image : nil }
+            ?? viewerCached
+            ?? feedCached
+            ?? CastImages.cachedInRow(url)
         ZoomingPicture(image: image, onTap: onTap, onZoom: onZoom)
             .overlay {
                 if image == nil {
@@ -131,10 +139,17 @@ private struct PicturePage: View {
             .accessibilityElement()
             .accessibilityLabel(label)
             .accessibilityAddTraits(.isImage)
-            .task(id: url) {
+            .task(id: identity) {
                 if let image { onLoad(image) }
-                sharp = await CastImages.load(url, maxPixels: CastImages.viewerPicturePixels)
-                if let sharp { onLoad(sharp) } else { failed = image == nil }
+                if viewerCached != nil { return }
+                // `/media/.../display` is at most 1,280 px, so a 1,400 px feed decode strictly below 1,400
+                // is already at full source resolution and needs no 3,072 px re-decode.
+                if let feedCached, max(feedCached.width, feedCached.height) < CastImages.feedPicturePixels {
+                    return
+                }
+                let loaded = await CastImages.load(url, maxPixels: CastImages.viewerPicturePixels)
+                sharp = loaded.map { (identity, $0) }
+                if let loaded { onLoad(loaded) } else { failed = image == nil }
             }
     }
 }

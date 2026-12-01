@@ -3,7 +3,7 @@ import Foundation
 /// What each network is told was read (`PUT /me/seen`), for twice-a-day summaries: the newest post its
 /// feed had on screen, and nothing read while Settings, Activity, or the composer was over it. A network
 /// is told at most once a minute, or at once when the app goes to the background
-/// (design/push-digest-plan.md). Pure, so it's tested without a network.
+/// (docs/NETWORK.md, Twice a day). Pure, so it's tested without a network.
 struct SeenReports {
     static let interval: TimeInterval = 60
 

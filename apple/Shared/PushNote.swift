@@ -4,12 +4,12 @@ import Foundation
 /// A network's notification as the iPhone's notification extension opens it: the sealed note from
 /// the relay's `s`, opened with the key this device made for that network, and the words the app
 /// writes from it. The network never words a notification itself, so it can't pose as another
-/// network or as the system. docs/NETWORK.md, Notifications; design/push-notifications-plan.md.
+/// network or as the system. docs/NETWORK.md, Notifications.
 struct PushNote: Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case post, reply, mention, approved, request, report, test }
+    enum Kind: String, Codable, Sendable { case post, reply, mention, approved, request, joined, report, test }
 
     let kind: Kind
-    /// Who posted, replied, mentioned, asked, or reported. For `approved` and `test`, the person it's for.
+    /// Who posted, replied, mentioned, asked, joined, or reported. For `approved` and `test`, the person it's for.
     let fid: UInt64
     let username: String
     let text: String
@@ -23,17 +23,39 @@ struct PushNote: Equatable, Sendable {
     let count: Int
     /// New posts only: up to three of their authors, most recent first.
     let usernames: [String]
+    /// Where the network keeps the picture of who it's about, and the post's first picture: its own
+    /// `/media/` paths with their signatures, or nil. The extension asks the network this device saved
+    /// for them, never a host a note names.
+    let face: String?
+    let picture: String?
+    /// A reply to your story rather than to a post (docs/NETWORK.md, Stories). Older networks never say.
+    let story: Bool
 
-    /// What iOS shows: the network's name as this device saved it at join, and the words.
+    /// What iOS shows. One person's note has their name on top, the network under it, and what they
+    /// did. Any other has the network on top. The network's name is the one this device saved at join.
     struct Words: Equatable, Sendable {
         let title: String
+        let subtitle: String
         let body: String
+    }
+
+    /// Whether one person did it, so the notification shows their face and name: all but an hour's or a
+    /// summary's several posts, "You’re in.", and a test.
+    var isFromOnePerson: Bool {
+        switch kind {
+        case .post: count == 1
+        case .reply, .mention, .request, .joined, .report: true
+        case .approved, .test: false
+        }
     }
 
     /// The relay takes at most this many characters of `sealed`.
     static let maxSealedCharacters = 3_072
     /// The longest text the app shows, as the network caps it.
     static let maxTextCharacters = 280
+    /// Feedback's FID, as `MentionSuggestions.feedbackFID`, which the notification extension doesn't
+    /// build with. Its reply always names it feedback, whatever name the network sends.
+    static let feedbackFID: UInt64 = 0
 
     /// Opens a sealed note, or nil when it isn't one: a wrong key, a changed byte, a version or kind
     /// this app doesn't know. iOS then shows the relay's fallback words.
@@ -56,21 +78,23 @@ struct PushNote: Equatable, Sendable {
         kind = wire.kind
         fid = wire.fid
         // An account without a username comes as "!" and its FID, which the fallback writes the same way.
-        username = Self.usable(wire.username) ?? "!\(wire.fid)"
+        username = wire.fid == Self.feedbackFID ? "feedback" : Self.usable(wire.username) ?? "!\(wire.fid)"
         text = Self.cleaned(wire.text ?? "")
         pictures = max(0, wire.pictures ?? 0)
         post = wire.post.flatMap(Self.hash)
         thread = wire.thread.flatMap(Self.hash)
         count = max(1, wire.count ?? 1)
         usernames = (wire.usernames ?? []).prefix(3).compactMap(Self.usable)
+        face = wire.face.flatMap { Self.mediaPath($0, size: "thumb") }
+        picture = wire.picture.flatMap { Self.mediaPath($0, size: "display") }
+        story = wire.kind == .reply && wire.story == true
     }
 
     func words(network: String) -> Words {
-        Words(title: network, body: body)
+        isFromOnePerson ? Words(title: username, subtitle: network, body: body) : Words(title: network, subtitle: "", body: body)
     }
 
-    private var who: String { username.hasPrefix("!") ? username : "@\(username)" }
-
+    /// What happened. One person's note leaves their name to the title.
     private var body: String {
         switch kind {
         case .post:
@@ -78,18 +102,22 @@ struct PushNote: Equatable, Sendable {
                 let posts = "\(count) new posts"
                 return usernames.isEmpty ? posts : "\(posts) from \(Self.list(usernames))"
             }
-            return text.isEmpty ? "\(who) posted \(picturesPhrase)" : "\(who): \(text)"
+            if !text.isEmpty { return text }
+            return pictures > 0 ? "Posted \(picturesPhrase)" : "Posted"
         case .reply:
-            if !text.isEmpty { return "\(who) replied: \(text)" }
-            return pictures > 0 ? "\(who) replied with \(picturesPhrase)" : "\(who) replied"
+            let replied = story ? "Replied to your story" : "Replied"
+            if !text.isEmpty { return "\(replied): \(text)" }
+            return pictures > 0 ? "\(replied) with \(picturesPhrase)" : replied
         case .mention:
-            return text.isEmpty ? "\(who) mentioned you" : "\(who) mentioned you: \(text)"
+            return text.isEmpty ? "Mentioned you" : "Mentioned you: \(text)"
         case .approved:
             return "You’re in."
         case .request:
-            return "\(who) asked to join"
+            return "Asked to join"
+        case .joined:
+            return "Joined with your invite"
         case .report:
-            return "\(who) reported a post"
+            return "Reported a post"
         case .test:
             return "Test notification. This iPhone hears from this network."
         }
@@ -132,6 +160,22 @@ struct PushNote: Equatable, Sendable {
         return scalar.properties.generalCategory == .control
     }
 
+    /// A path the network signed for one of its own images at `size`: `/media/`, the image's 22
+    /// characters, the size, a time, and a signature. Anything else is dropped, so a note can't send
+    /// the phone to another path, with other parameters, or off the network.
+    private static func mediaPath(_ text: String, size: String) -> String? {
+        let start = "/media/"
+        let parts = text.dropFirst(start.count).split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let place = (parts.first ?? "").split(separator: "/", omittingEmptySubsequences: false)
+        let fields = (parts.count == 2 ? parts[1] : "").split(separator: "&", omittingEmptySubsequences: false)
+        let word = { (text: Substring) in !text.isEmpty && text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") } }
+        guard text.hasPrefix(start), text.utf8.count <= 160, place.count == 2, place[0].count == 22, word(place[0]), place[1] == size,
+              fields.count == 2, fields[0].hasPrefix("e="), fields[1].hasPrefix("s="),
+              (1...12).contains(fields[0].count - 2), fields[0].dropFirst(2).allSatisfy({ $0.isASCII && $0.isNumber }),
+              (20...64).contains(fields[1].count - 2), word(fields[1].dropFirst(2)) else { return nil }
+        return text
+    }
+
     private static func hash(_ text: String) -> String? {
         let digits = text.dropFirst(2)
         guard text.hasPrefix("0x"), digits.count == 40, digits.allSatisfy(\.isHexDigit) else { return nil }
@@ -149,6 +193,9 @@ struct PushNote: Equatable, Sendable {
         let thread: String?
         let count: Int?
         let usernames: [String]?
+        let face: String?
+        let picture: String?
+        let story: Bool?
     }
 }
 

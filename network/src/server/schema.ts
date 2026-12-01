@@ -13,9 +13,14 @@ export function ensureSchema(db: D1Database): Promise<void> {
 }
 
 async function currentVersion(db: D1Database) {
-  await db.prepare("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)").run();
-  const row = await db.prepare("SELECT version FROM schema_version").first<{ version: number }>();
-  return row?.version ?? 0;
+  try {
+    const row = await db.prepare("SELECT version FROM schema_version").first<{ version: number }>();
+    return row?.version ?? 0;
+  } catch {
+    await db.prepare("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)").run();
+    const row = await db.prepare("SELECT version FROM schema_version").first<{ version: number }>();
+    return row?.version ?? 0;
+  }
 }
 
 async function migrate(db: D1Database) {

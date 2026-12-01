@@ -34,7 +34,11 @@ export function describePost(post: Post, name: (fid: number) => string): string[
   const lines = [`${name(post.fid).padEnd(7)} ${post.text}${counts ? `   (${counts})` : ""}`];
   for (const embed of post.embeds) {
     if (embed.type === "post") lines.push(`        ↳ quotes ${embed.post ? `${name(embed.post.fid)}: ${embed.post.text}` : "a deleted post"}`);
-    if (embed.type === "link") lines.push(`        ↳ link ${embed.url}`);
+    if (embed.type === "link" && "post" in embed) {
+      lines.push(`        ↳ quotes ${embed.post ? `${name(embed.post.fid)}: ${embed.post.text}` : "a deleted post"} (by link)`);
+    } else if (embed.type === "link") {
+      lines.push(`        ↳ link ${embed.url}`);
+    }
   }
   return lines;
 }

@@ -82,3 +82,20 @@ final class CastImageTests: XCTestCase {
         XCTAssertEqual(followed?.absoluteString, "https://cdn.example.com/b.png")
     }
 }
+
+final class CastImageKeyTests: XCTestCase {
+    func testANetworkLinksSignatureIsLeftOutOfItsKey() {
+        let a = URL(string: "https://37.fatline.tech/media/AAAA/display?e=100&s=abc")!
+        let b = URL(string: "https://37.fatline.tech/media/AAAA/display?e=200&s=def")!
+        XCTAssertEqual(CastImages.identity(a), CastImages.identity(b))
+        XCTAssertEqual(CastImages.canonicalURL(a).absoluteString, "https://37.fatline.tech/media/AAAA/display")
+    }
+
+    func testOtherQueriesOnAMediaPathPickDifferentPictures() {
+        let small = URL(string: "https://pbs.twimg.com/media/X?name=small")!
+        let original = URL(string: "https://pbs.twimg.com/media/X?name=orig")!
+        XCTAssertNotEqual(CastImages.identity(small), CastImages.identity(original))
+        let more = URL(string: "https://37.fatline.tech/media/AAAA/display?e=100&s=abc&w=2")!
+        XCTAssertEqual(CastImages.canonicalURL(more), more)
+    }
+}

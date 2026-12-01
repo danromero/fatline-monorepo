@@ -79,7 +79,7 @@ final class PushTestRun {
         case .denied:
             return finish(0, .fail("Off for Fatline. Turn them on in iOS Settings → Notifications → Fatline.", started.elapsed))
         default:
-            return finish(0, .fail("iOS hasn’t asked yet. Open the app again to see its question.", started.elapsed))
+            return finish(0, .fail("iOS hasn’t asked yet. Open a network’s Settings › Notifications to see its question.", started.elapsed))
         }
 
         // The device token iOS gives at each launch.

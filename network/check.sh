@@ -43,7 +43,33 @@ fi
 status "the network itself needs a session" 401 /api/v1/network
 status "the feed needs a session" 401 /api/v1/feed
 status "an unknown invite code is refused" 404 /api/v1/invites/not-a-real-code
-status "the admin pages need a session" 401 /admin
+# 401 from the network, or a redirect to Cloudflare Access's sign-in when Access stands in front of /admin.
+location=$(curl -sS -m 30 -o /dev/null -w '%{redirect_url}' "$base/admin" 2>/dev/null) || true
+call "$base/admin"
+if [ "$code" = 401 ] || { [ "$code" = 302 ] && printf %s "$location" | grep -qE '^https://[^/]+\.cloudflareaccess\.com/'; }; then
+  pass "the admin pages need a session"
+else
+  fail "the admin pages need a session" "HTTP $code, expected 401, or 302 to Cloudflare Access"
+fi
+
+# The web app, where WEB is on: the page a computer gets, its script, and its service worker.
+mac="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
+headers=$(mktemp)
+trap 'rm -f "$body" "$headers"' EXIT
+call -A "$mac" -D "$headers" "$base/"
+script=$(grep -o '/app/[A-Za-z0-9._-]*\.js' "$body" 2>/dev/null | head -1)
+if [ "$code" = 200 ] && [ -n "$script" ]; then
+  pass "the web app is on, and a computer gets it at /"
+  if grep -qi "^content-security-policy:.*default-src 'none'" "$headers"; then
+    pass "the web app loads nothing but its own files"
+  else
+    fail "the web app loads nothing but its own files" "no content policy on /"
+  fi
+  status "the web app's script is there" 200 "$script"
+  status "the web app's service worker is there" 200 /sw.js
+else
+  printf 'skip  the web app (WEB is not on)\n'
+fi
 
 if [ "$failed" = 0 ]; then
   echo "Everything checked out."

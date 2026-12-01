@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { NetworkClient } from "../client/client.ts";
 import { MessageType, signMessage } from "../src/protocol/messages.ts";
 import { alice, bob, carol, castBody, erin, findPost, rejects, useCabin } from "./fixtures.ts";
 
@@ -11,7 +12,7 @@ const { as, joined, devices } = fixture;
 describe("members", () => {
   test("the member list, profiles, and mutes", async () => {
     const names = (await as(bob).members()).map((member) => member.username);
-    assert.deepEqual(names, ["alice", "bob", "carol", "!1005"]);
+    assert.deepEqual(names, ["alice", "bob", "carol", "erin"]);
     const me = await as(bob).updateProfile({ displayName: "Bob B.", bio: "Cooks" });
     assert.deepEqual([me.displayName, me.bio], ["Bob B.", "Cooks"]);
     await rejects(as(bob).updateProfile({ displayName: "x".repeat(33) }), 400, /32/);
@@ -84,21 +85,24 @@ describe("members", () => {
 
     await rejects(as(carol).feed(), 401);
     assert.equal(await as(carol).signIn(), "refused");
-    assert.equal(await (await fixture.network.device(carol)).join(), "refused");
+    await rejects(NetworkClient.forNetwork(as(carol).identity, fixture.network.host).join(), 401);
     assert.deepEqual((await as(alice).blocks()).map((block) => block.fid), [carol.fid]);
     const actions = (await as(alice).log()).map((entry) => entry.action);
     assert.ok(actions.includes("removed"));
 
+    // Unblocked, an invite lets them in again, as a new account.
     await as(alice).unblock(carol.fid);
-    assert.equal(await joined(carol), "pending");
+    const gone = carol.fid;
+    assert.equal(await joined(carol, (await as(alice).createInvite()).code), "approved");
+    assert.ok(carol.fid > gone);
   });
 
-  test("leaving deletes what you posted, and you can ask to join again", async () => {
+  test("leaving deletes what you posted, and an invite lets you in again", async () => {
     const goodbye = await as(erin).post({ text: "Goodbye" });
     await as(erin).leave();
     assert.ok(!findPost((await as(bob).feed()).posts, goodbye));
     assert.equal(await as(erin).signIn(), "refused");
-    assert.equal(await (await fixture.network.device(erin)).join(), "pending");
+    assert.equal(await joined(erin, (await as(alice).createInvite()).code), "approved");
   });
 
   test("the admin can't leave or remove themselves", async () => {

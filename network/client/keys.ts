@@ -1,6 +1,5 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { mnemonicToAccount } from "viem/accounts";
-import { deviceKeyTypedData, networkKeyText, sessionText, unixTime } from "../src/protocol/approvals.ts";
+import { accountText, linkText, networkKeyText, sessionText, unixTime } from "../src/protocol/approvals.ts";
 import type { Signer } from "../src/protocol/messages.ts";
 import { fromHex, toHex } from "../src/protocol/protobuf.ts";
 
@@ -38,13 +37,18 @@ export class Ed25519Key implements Signer {
   }
 }
 
+/** A custody address's approval of a device key, from before a network left Farcaster. */
 export interface DeviceApproval {
   issuedAt: number;
   /** 65 bytes from the custody address, as hex. */
   signature: string;
 }
 
-/** A device's key and the custody address's approval of it. Made once per device. */
+/**
+ * A member's device key on a network, which the network took itself: an invite, a passkey or a
+ * welcome-back link let it in. `custody` and `approval` are empty, but for a device a custody address
+ * approved before its network left Farcaster, which still sends that approval with its joins.
+ */
 export interface Identity {
   fid: number;
   custody: string;
@@ -52,25 +56,23 @@ export interface Identity {
   approval: DeviceApproval;
 }
 
-/** The custody address a recovery phrase holds, on the path Farcaster and the apps use. */
-export function custodyAddress(phrase: string): string {
-  return mnemonicToAccount(normalize(phrase)).address.toLowerCase();
-}
-
-/** Signs the device key approval with the recovery phrase, as the apps' recovery helper will. */
-export async function approveDevice(phrase: string, fid: number, device: Ed25519Key, now = new Date()): Promise<Identity> {
-  const account = mnemonicToAccount(normalize(phrase));
-  const issuedAt = unixTime(now);
-  const signature = await account.signTypedData(deviceKeyTypedData(fid, device.publicKey, issuedAt));
-  return { fid, custody: account.address.toLowerCase(), device, approval: { issuedAt, signature } };
-}
-
 export interface NetworkApproval {
   issued: number;
   signature: string;
 }
 
-export function approveNetworkKey(identity: Identity, host: string, networkKey: Ed25519Key, now = new Date()): NetworkApproval {
+/**
+ * A device for a new account: its key, new unless given, and what it sends to open the account, signed
+ * with that key (`accountText`).
+ */
+export function accountRequest(host: string, username: string, invite: string, now = new Date(), device = Ed25519Key.random()) {
+  const issued = unixTime(now);
+  const signature = device.signText(accountText(host, username, device.publicKey, issued));
+  return { device, request: { invite, username, deviceKey: toHex(device.publicKey), issued, signature } };
+}
+
+/** `networkKey` needs only its public half, so a device can approve a key a browser holds. */
+export function approveNetworkKey(identity: Identity, host: string, networkKey: { publicKey: Uint8Array }, now = new Date()): NetworkApproval {
   const issued = unixTime(now);
   return { issued, signature: identity.device.signText(networkKeyText(host, identity.fid, networkKey.publicKey, issued)) };
 }
@@ -81,6 +83,9 @@ export function signSession(fid: number, host: string, networkKey: Ed25519Key, n
   return { issued, nonce, signature: networkKey.signText(sessionText(host, fid, issued, nonce)) };
 }
 
-function normalize(phrase: string) {
-  return phrase.trim().toLowerCase().split(/\s+/u).join(" ");
+/** What a browser sends to POST /link to ask whether a device has approved its key. */
+export function signLink(host: string, networkKey: Ed25519Key, now = new Date()) {
+  const issued = unixTime(now);
+  const nonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
+  return { networkKey: toHex(networkKey.publicKey), issued, nonce, signature: networkKey.signText(linkText(host, networkKey.publicKey, issued, nonce)) };
 }

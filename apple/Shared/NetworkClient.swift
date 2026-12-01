@@ -30,16 +30,57 @@ struct NetworkMembership: Codable, Hashable, Identifiable, Sendable {
     var isAdmin = false
     /// A link to the network's picture, or nil for its first letter.
     var icon: String?
-    /// A link to this account's Farcaster picture, which the app uploads once the network lets it in,
-    /// and then forgets.
-    var farcasterPicture: String?
     /// True once the network has let this account in, so a refusal after that reads as being removed.
     var wasApproved: Bool?
     /// What this device hears from the network. Nil is the default: all posts, and for an admin, join
     /// requests and reports.
     var pushChoices: PushChoices?
+    /// What the network lets a screenshot show, as it last said, so a launch hides what it should
+    /// before the network answers. Nil until it says.
+    var screenshots: ScreenshotRule?
+    /// This device's key for this network alone, for an account the network keeps itself or a device a
+    /// passkey let in: it approves this device's network keys here, with no custody address behind it
+    /// (docs/NETWORK.md, Accounts). Nil for a Farcaster account's membership, whose device key is the
+    /// one `NetworkDevice` holds for every network.
+    var ownDeviceKey: Data?
+    /// The username the network gave this account as it let this device in, for the first run's
+    /// screens before the network's first read. Nil for a Farcaster account's.
+    var username: String?
+    /// Whether the network keeps accounts of its own and takes passkeys (`GET /` says
+    /// `"accounts": true`), as it last said. Nil until it says.
+    var accounts: Bool?
+    /// Whether members can make passkeys there (`GET /` says `"passkeys": true`, or `"accounts": true`, which
+    /// implies it), as it last said. Nil until it says.
+    var passkeys: Bool?
+    /// When the network left Farcaster (`GET /` or `GET /network` says `leftFarcaster`), as first heard, or
+    /// nil until it says. Kept for good: a network that stops saying it is still taken as left, and only
+    /// joining again starts over (docs/NETWORK.md, Leaving Farcaster). From then the app takes the network's
+    /// word for every member's keys there (NetworkSignatures), and its members are all accounts it keeps.
+    var leftFarcaster: Int64?
 
     var id: String { host }
+    /// An account whose device key is this network's alone: no recovery phrase or other network shares it.
+    var hasOwnDevice: Bool { ownDeviceKey != nil }
+    /// A Farcaster account's membership on a network that hasn't left Farcaster: the recovery phrase is the
+    /// way in, and a passkey waits for the move. Once the network has left, the account is the network's.
+    var onFarcaster: Bool { !hasOwnDevice && leftFarcaster == nil }
+
+    /// This membership saved over `old`, keeping when the network left Farcaster, which a copy made before
+    /// the app heard doesn't have: one way, whatever saves last.
+    func keepingLeft(of old: NetworkMembership?) -> NetworkMembership {
+        guard leftFarcaster == nil, let left = old?.leftFarcaster else { return self }
+        var kept = self
+        kept.leftFarcaster = left
+        return kept
+    }
+    /// Whether members can make passkeys on this network, as it last said.
+    var takesPasskeys: Bool { accounts == true || passkeys == true }
+    /// What a screenshot of the network may show on this device. A network that hasn't let you in shows
+    /// nothing of its own, and its admins see everything, so they can screenshot a bug ([owner],
+    /// November 27, 2026).
+    var screenshotRule: ScreenshotRule {
+        status == .approved && !isAdmin ? screenshots ?? .allowed : .allowed
+    }
     /// Refused after being let in: the admin removed this account. Only a member has a name for the
     /// network, which covers memberships saved before `wasApproved`.
     var removed: Bool { status == .refused && (wasApproved == true || name != nil) }
@@ -99,6 +140,14 @@ struct NetworkPost: Codable, Hashable, Identifiable, Sendable {
         let hash: String
         let fid: UInt64
         let text: String
+        /// When it was sent. A network from before quotes showed it leaves it out.
+        var time: Int64?
+        /// Whom its text mentions, for checking it against `message`.
+        var mentions: [Mention]?
+        /// Its pictures, and nothing else. A network from before quotes showed them sends none.
+        var embeds: [Embed]?
+        /// The signed message, base64, which the app checks (NetworkSignatures).
+        var message: String?
     }
 
     struct Embed: Codable, Hashable, Sendable {
@@ -111,6 +160,7 @@ struct NetworkPost: Codable, Hashable, Identifiable, Sendable {
         let type: String
         var url: String?
         var hash: String?
+        /// A quote's post, or for a link to a post on this network, that post. Nil when it's gone.
         var post: Quoted?
         // An image: its size, and signed links to its display size and the file itself.
         var width: Int?
@@ -129,13 +179,45 @@ struct NetworkPost: Codable, Hashable, Identifiable, Sendable {
     let parent: String?
     /// Who wrote the post a reply answers. A network from before replies showed in the feed sends none.
     var parentFid: UInt64?
-    let embeds: [Embed]
+    /// The post a reply's conversation started from. A network from before replies to replies sends
+    /// none, and then it's the parent.
+    var root: String? = nil
+    var embeds: [Embed]
     let replies: Int
     let likes: Int
     let liked: Bool
     let deleted: Bool
+    /// The signed message, base64, which the app checks (NetworkSignatures). None on a placeholder.
+    var message: String? = nil
+    /// A story (NetworkStories): from `GET /stories`, or a like on one in Activity. Never in the feed.
+    var story: Bool? = nil
+    /// A story's: whether you've watched it, and on your own, how many others have.
+    var seen: Bool? = nil
+    var views: Int? = nil
+    /// The story a post replies to, which its signed message quotes (docs/NETWORK.md, Stories). The
+    /// story isn't among `embeds`.
+    var storyReply: StoryReply? = nil
+    /// When a reply to a story, and each reply under it, goes with the story (Unix seconds). The network
+    /// deletes it within the hour after. Nil on everything else, and from networks before November 30, 2026.
+    var ends: Int64? = nil
+    /// Set here, never by the network: the post didn't check out, so it shows as "Post hidden" in its
+    /// place, with nothing the network sent in it but where it sits (`NetworkCheck.hiding`).
+    var hidden = false
+
+    private enum CodingKeys: String, CodingKey {
+        case hash, fid, time, text, mentions, parent, parentFid, root, embeds, replies, likes, liked, deleted, message, story, seen, views,
+             storyReply, ends
+    }
+
+    /// Whose story, and which: what its line in the feed opens while the story is live.
+    struct StoryReply: Codable, Hashable, Sendable {
+        let fid: UInt64
+        let hash: String
+    }
 
     var id: String { hash }
+    /// The post at the top of this one's conversation, which opens with it.
+    var conversation: String { root ?? parent ?? hash }
 }
 
 struct NetworkMember: Codable, Hashable, Identifiable, Sendable {
@@ -145,7 +227,8 @@ struct NetworkMember: Codable, Hashable, Identifiable, Sendable {
     let bio: String
     let role: String
     let joined: Int64
-    let muted: Bool
+    /// Set here too, the moment a mute goes through, since the list is only read every few minutes.
+    var muted: Bool
     /// A signed link to their picture's thumb size.
     var avatar: String?
     /// Whether the picture was uploaded to this network, rather than copied from Farcaster.
@@ -160,7 +243,32 @@ struct NetworkInfo: Codable, Sendable {
     let name: String
     /// A link to the network's picture, which changes with it, or nil.
     var icon: String?
-    let retention: String
+    /// How long the network keeps posts: "30 days" or "forever". For its welcome.
+    var retention: String?
+    /// How many pictures a post can have, besides 2 links or quoted posts. Nil from a network from
+    /// before November 25, 2026, which takes 2 attachments in all.
+    var maxPictures: Int?
+    /// Whether the admin turned on feedback: a post that says @feedback is copied for them, and liked
+    /// by FID 0, named feedback, as the receipt. Nil from servers before November 25, 2026, which have none.
+    var feedback: Bool?
+    /// Whether the network takes stories (NetworkStories). Left out by every other network.
+    var stories: Bool?
+    /// Whether the network has the Lobby (NetworkLobby). Left out by every other network.
+    var lobby: Bool?
+    /// Whether its Lobby has the live room, `GET /lobby/live`. Left out by networks without it.
+    var lobbyLive: Bool?
+    /// What a screenshot of the network may show: "allowed", "names" or "posts" (`ScreenshotRule`). Nil
+    /// from servers before November 25, 2026, which allow everything.
+    var screenshots: String?
+    /// When the admin turned the passkey prompt on, in Unix seconds, for a member with no passkey there.
+    /// Left out when it's off, when this member has one, and by older networks.
+    var passkeyNudge: Int64?
+    /// When the network left Farcaster, in Unix seconds (docs/NETWORK.md, Leaving Farcaster). Left out
+    /// until it has, and by older networks. `NetworkMembership.leftFarcaster` keeps it for good.
+    var leftFarcaster: Int64?
+    /// The day the admin plans to leave Farcaster, "YYYY-MM-DD", until the network has: the passkey prompt
+    /// names it (`LeavingDay`). Left out when none is set, and by older networks.
+    var leavesFarcaster: String?
     let you: NetworkMember
 }
 
@@ -173,8 +281,9 @@ struct NetworkActivity: Codable, Sendable {
 
     struct Item: Codable, Hashable, Identifiable, Sendable {
         let kind: String
-        let post: NetworkPost
-        /// For a reply, the post it answers. For a like on your reply, the post your reply answers.
+        var post: NetworkPost
+        /// For a reply, the post it answers. For a like on your reply, the post your reply answers. For a
+        /// quote, your post it quotes.
         var parent: NetworkPost?
         /// For a like: up to 3 of the newest likers, newest first, how many liked the post, and when
         /// the newest like was.
@@ -182,9 +291,9 @@ struct NetworkActivity: Codable, Sendable {
         var count: Int?
         var time: Int64?
 
-        /// The post whose replies this item belongs with: the answered post for a reply.
-        var threadRoot: NetworkPost { parent ?? post }
         var isLike: Bool { kind == "like" }
+        /// A reply to one of your stories, whose `parent` is the story while it's live.
+        var isStoryReply: Bool { kind == "storyReply" }
         /// When it happened: the newest like for a like, or the post's own time.
         var when: Int64 { isLike ? time ?? post.time : post.time }
         /// A post can be in the list once as a reply or mention and once for its likes. A like's row
@@ -193,6 +302,102 @@ struct NetworkActivity: Codable, Sendable {
     }
 
     let items: [Item]
+    /// For an admin who asks: the newest errors from members' apps and feedback copies, newest first.
+    var inbox: [NetworkInboxItem]?
+    /// For an app that asks: the browsers signed in to your account lately, newest first. Nil from
+    /// servers before November 25, 2026, which have none to tell of.
+    var browsers: [NetworkBrowserNote]?
+    /// For an app that asks: who joined in the stretch the page covers, newest first. Nil from servers
+    /// before November 27, 2026, whose feed had them instead.
+    var joins: [NetworkJoin]?
+
+    private enum CodingKeys: String, CodingKey { case items, inbox, browsers, joins }
+
+    init(items: [Item], inbox: [NetworkInboxItem]? = nil, browsers: [NetworkBrowserNote]? = nil, joins: [NetworkJoin]? = nil) {
+        self.items = items
+        self.inbox = inbox
+        self.browsers = browsers
+        self.joins = joins
+    }
+
+    /// An inbox, a list of browsers, or who joined that can't be read is left out, rather than the whole
+    /// of Activity.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        items = try container.decode([Item].self, forKey: .items)
+        inbox = try? container.decodeIfPresent([NetworkInboxItem].self, forKey: .inbox)
+        browsers = try? container.decodeIfPresent([NetworkBrowserNote].self, forKey: .browsers)
+        joins = try? container.decodeIfPresent([NetworkJoin].self, forKey: .joins)
+    }
+}
+
+/// A browser one of your devices signed in to your account on a network (`GET /activity?browsers=1`;
+/// docs/NETWORK.md, Browsers), for its line in Activity on every device: "Chrome on Mac signed in".
+/// One that was signed out since stays in the list, with when.
+struct NetworkBrowserNote: Codable, Hashable, Identifiable, Sendable {
+    /// The browser's network key, `0x` and 64 hex digits: what `DELETE /me/keys/{key}` signs out.
+    let key: String
+    /// The name it was approved with, which is the browser's own word for itself, or the word of
+    /// whoever sent its link.
+    var label: String?
+    /// When a device approved it, in Unix seconds. Its line sits here among Activity's rows.
+    let added: Int64
+    /// When it was signed out for good, or nil while it can still sign in.
+    var ended: Int64?
+
+    var id: String { key }
+    var isSignedIn: Bool { ended == nil }
+
+    /// The name to show: the label when it's one the web app makes, by the rule the approving screen
+    /// applies to a link's name (`BrowserLink.cleanName`), or "A browser". Never nothing, so a browser
+    /// can't hide its line by what it calls itself, and never words of its own choosing.
+    var name: String { label.flatMap(BrowserLink.cleanName) ?? BrowserLink.unnamed }
+
+    /// A key is a key. One that isn't couldn't be signed out, and would go into an address as it came.
+    var fitsLimits: Bool { BrowserLink.key(key) != nil }
+}
+
+extension NetworkBrowserNote {
+    /// A label or an end that can't be read is left out, rather than the browser's line: it shows as
+    /// "A browser", still signed in.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        added = try container.decode(Int64.self, forKey: .added)
+        label = try? container.decodeIfPresent(String.self, forKey: .label)
+        ended = try? container.decodeIfPresent(Int64.self, forKey: .ended)
+    }
+}
+
+/// An error a member's app showed, or a post that said @feedback, in the admin's Activity
+/// (`GET /activity?inbox=1`). Each opens its item on the admin pages.
+struct NetworkInboxItem: Codable, Hashable, Identifiable, Sendable {
+    let kind: String
+    /// The error's number, or the feedback post's hash.
+    let ref: String
+    let time: Int64
+    let fid: UInt64
+    let username: String
+    let text: String
+    /// An error's request, status, and build, such as "POST /messages · 500 · iphone/0.5".
+    var detail: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, ref = "id", time, fid, username, text, detail
+    }
+
+    var id: String { "\(kind) \(ref)" }
+    var isError: Bool { kind == "error" }
+
+    /// The admin page it opens, as the sign-in link's `next`, and the item there, as its fragment.
+    var landing: (page: String, item: String) { isError ? ("errors", "e\(ref)") : ("feedback", "f\(ref)") }
+
+    var fitsLimits: Bool {
+        ["error", "feedback"].contains(kind) && NetworkLimits.fits(ref, NetworkLimits.hashBytes)
+            && ref.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            && NetworkLimits.fits(username, NetworkLimits.usernameBytes) && NetworkLimits.fits(text, NetworkLimits.previewBytes)
+            && NetworkLimits.fits(detail, NetworkLimits.previewBytes)
+    }
 }
 
 extension NetworkActivity.Item {
@@ -240,16 +445,22 @@ enum NetworkLimits {
     static let members = 10_000
     /// The newest likers a like in Activity names.
     static let likers = 3
+    /// The browsers a network tells of in Activity.
+    static let browsers = 10
 
     static func fits(_ text: String?, _ bytes: Int) -> Bool { (text?.utf8.count ?? 0) <= bytes }
 }
 
 extension NetworkPost {
     var fitsLimits: Bool {
-        NetworkLimits.fits(text, NetworkLimits.textBytes) && NetworkLimits.fits(hash, NetworkLimits.hashBytes)
-            && NetworkLimits.fits(parent, NetworkLimits.hashBytes) && mentions.count <= NetworkLimits.mentions
+        // Pictures and links are counted apart, as the network counts them.
+        let pictures = embeds.filter { $0.type == "image" }.count
+        return NetworkLimits.fits(text, NetworkLimits.textBytes) && NetworkLimits.fits(hash, NetworkLimits.hashBytes)
+            && NetworkLimits.fits(parent, NetworkLimits.hashBytes) && NetworkLimits.fits(storyReply?.hash, NetworkLimits.hashBytes)
+            && mentions.count <= NetworkLimits.mentions
             && mentions.allSatisfy { NetworkLimits.fits($0.username, NetworkLimits.usernameBytes) }
-            && embeds.count <= NetworkMessages.maxEmbeds && embeds.allSatisfy(\.fitsLimits)
+            && pictures <= NetworkMessages.maxPictures && embeds.count - pictures <= NetworkMessages.maxLinks
+            && embeds.allSatisfy(\.fitsLimits)
     }
 
     /// The posts that fit, from the first `limit`.
@@ -262,6 +473,8 @@ extension NetworkPost.Embed {
     var fitsLimits: Bool {
         NetworkLimits.fits(type, 16) && NetworkLimits.fits(url, NetworkLimits.linkBytes) && NetworkLimits.fits(hash, NetworkLimits.hashBytes)
             && NetworkLimits.fits(post?.text, NetworkLimits.textBytes) && NetworkLimits.fits(post?.hash, NetworkLimits.hashBytes)
+            && (post?.embeds ?? []).count <= NetworkMessages.maxPictures
+            && (post?.embeds ?? []).allSatisfy { $0.post == nil && $0.fitsLimits }
             && NetworkLimits.fits(src, NetworkLimits.addressBytes) && NetworkLimits.fits(full, NetworkLimits.addressBytes)
             && NetworkLimits.fits(preview?.title, NetworkLimits.previewBytes)
             && NetworkLimits.fits(preview?.description, NetworkLimits.previewBytes)
@@ -277,74 +490,75 @@ extension NetworkMember {
     }
 }
 
+/// An error the app is about to show from a network, as it goes to the admin: the words, and when it came
+/// from a request, which one and the status the network answered.
+struct NetworkFailure: Equatable, Sendable {
+    let message: String
+    var request: String? = nil
+    var status: Int? = nil
+}
+
 enum NetworkError: LocalizedError, Equatable {
     case server(status: Int, message: String)
+    /// Past one of the network's limits for the day (UTC), in the network's words. Asking again can't
+    /// help until midnight UTC.
+    case dailyLimit(message: String)
     case unreachable
     case refused
     case notSignedIn
 
     var errorDescription: String? {
         switch self {
-        case .server(_, let message): message
+        case .server(_, let message), .dailyLimit(let message): message
         case .unreachable: "Couldn’t reach the network."
         case .refused: "You’re not a member of this network."
         case .notSignedIn: "Sign in to this network again."
         }
     }
-}
 
-/// Farcaster's ID registry on Optimism, read directly, so no server can say who owns an FID.
-enum Optimism {
-    /// Public Optimism RPCs, tried in order, since any one can turn requests away for a while.
-    private static var rpcs: [URL] {
-        #if DEBUG
-        // `npm run demo -- --app` prints a stand-in for Optimism, so a local demo network can be joined.
-        if let local = ProcessInfo.processInfo.environment["FATLINE_OPTIMISM_URL"], let url = URL(string: local) { return [url] }
-        #endif
-        return ["https://mainnet.optimism.io", "https://optimism-rpc.publicnode.com", "https://optimism.drpc.org"].compactMap(URL.init(string:))
-    }
-    private static let idRegistry = "0x00000000Fc6c5F01Fc30151999387Bb99A9f489b"
-
-    /// The FID an address owns, or nil.
-    static func fid(owning address: String) async throws -> UInt64? {
-        for rpc in rpcs {
-            do {
-                return try await fid(owning: address, rpc: rpc)
-            } catch {
-                continue
-            }
+    /// What the network answered, for the errors that are its own words: the status and the message.
+    var answered: (status: Int, message: String)? {
+        switch self {
+        case .server(let status, let message): (status, message)
+        case .dailyLimit(let message): (429, message)
+        case .unreachable, .refused, .notSignedIn: nil
         }
-        throw NetworkError.server(status: 0, message: "Couldn’t reach Optimism to look up your account.")
     }
 
-    private static func fid(owning address: String, rpc: URL) async throws -> UInt64? {
-        let argument = String(repeating: "0", count: 24) + address.lowercased().dropFirst(2)
-        var request = URLRequest(url: rpc, timeoutInterval: 8)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "jsonrpc": "2.0", "id": 1, "method": "eth_call",
-            "params": [["to": idRegistry, "data": "0xd94fe832" + argument], "latest"]
-        ])
-        let (data, response) = try await HTTP.loadResponse(request)
-        struct Answer: Decodable { let result: String? }
-        guard response.statusCode == 200, let result = try JSONDecoder().decode(Answer.self, from: data).result,
-              let value = UInt64(result.dropFirst(2).suffix(16), radix: 16) else {
-            throw NetworkError.server(status: response.statusCode, message: "Couldn’t reach Optimism to look up your account.")
-        }
-        return value == 0 ? nil : value
+    /// Midnight UTC after `now`, when a network's daily limits start over.
+    static func dailyLimitEnds(after now: Date = .now) -> Date {
+        Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 86_400).rounded(.down) * 86_400 + 86_400)
     }
 }
 
-/// What `GET /invites/{code}` says: the network's name and picture link, as it gives them.
+/// What `GET /invites/{code}` says: the network's name and picture link, as it gives them, who made
+/// the code, and the only account it lets in, when there is one.
 struct NetworkInvite: Decodable, Hashable, Sendable {
     let name: String?
     let icon: String?
+    let invitedBy: String?
+    let forFid: UInt64?
+    let forUsername: String?
+    /// The invite can open an account the network keeps itself, with a username and no Farcaster
+    /// account (docs/NETWORK.md, Accounts). Nil from a network without them.
+    var accounts: Bool?
+    /// With `accounts`, what asks the network whether a username is free, for half an hour
+    /// (`GET /usernames/{name}?ticket=`). Never shown or kept.
+    var ticket: String?
 
-    init(name: String?, icon: String?) {
+    init(name: String?, icon: String?, invitedBy: String? = nil, forFid: UInt64? = nil, forUsername: String? = nil,
+         accounts: Bool? = nil, ticket: String? = nil) {
         self.name = name
         self.icon = icon
+        self.invitedBy = invitedBy
+        self.forFid = forFid
+        self.forUsername = forUsername
+        self.accounts = accounts
+        self.ticket = ticket
     }
+
+    /// Whether this invite opens an account the network keeps, with a ticket to ask about names.
+    var opensAccount: Bool { accounts == true && forFid == nil && ticket.map { !$0.isEmpty && $0.utf8.count <= 256 } == true }
 
     init(data: Data) throws {
         do {
@@ -355,14 +569,54 @@ struct NetworkInvite: Decodable, Hashable, Sendable {
     }
 }
 
+/// What a network says about an invite code before anything about this device is sent.
+enum InviteLookup: Equatable, Sendable {
+    case live(NetworkInvite)
+    case used
+    case expired
+    /// Revoked, never made, or not shaped like a code.
+    case unknown
+}
+
+/// An invite as the admin's list has it.
+struct NetworkAdminInvite: Decodable, Hashable, Sendable, Identifiable {
+    let code: String
+    let usesLeft: Int?
+    let expires: Int64?
+    let revoked: Int64?
+    /// Who it's for, as the admin wrote it.
+    let note: String?
+    /// The only account it lets in.
+    let forUsername: String?
+
+    var id: String { code }
+
+    /// Whether it can still let someone in.
+    func isOpen(at now: Int64) -> Bool {
+        revoked == nil && (expires.map { $0 > now } ?? true) && (usesLeft.map { $0 > 0 } ?? true)
+    }
+
+    /// Its link, made here from the network's address rather than taken from the network's answer.
+    func link(host: String) -> URL {
+        NetworkMessages.origin(host).appending(path: "i/\(code)")
+    }
+}
+
 /// Talks to one network's server as this device.
 /// Network reads kept in memory with their ETags, by address, for `If-None-Match`. An unchanged feed
 /// then costs the network one database row and sends nothing back. A network's answers name the
 /// viewer and change at least each hour, as its picture links do.
 final class NetworkAnswers: @unchecked Sendable {
-    struct Kept {
+    struct Kept: @unchecked Sendable {
         let etag: String
         let data: Data
+        let decoded: Any?
+
+        init(etag: String, data: Data, decoded: Any? = nil) {
+            self.etag = etag
+            self.data = data
+            self.decoded = decoded
+        }
     }
 
     static let shared = NetworkAnswers()
@@ -383,9 +637,9 @@ final class NetworkAnswers: @unchecked Sendable {
         }
     }
 
-    func keep(_ address: String, etag: String, data: Data) {
+    func keep(_ address: String, etag: String, data: Data, decoded: Any? = nil) {
         lock.withLock {
-            kept[address] = Kept(etag: etag, data: data)
+            kept[address] = Kept(etag: etag, data: data, decoded: decoded)
             order.removeAll { $0 == address }
             order.append(address)
             while order.count > Self.limit { kept[order.removeFirst()] = nil }
@@ -404,6 +658,10 @@ struct NetworkClient: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     let membership: NetworkMembership
+    /// Hears each error this client is about to throw for an answer from the network, so the app can tell
+    /// the network's admin (NetworkErrorReports). Not for not reaching it, a session that ended, being
+    /// removed, or an old build. Nil, as in tests, tells no one.
+    var onError: (@Sendable (NetworkFailure) -> Void)? = nil
     /// How requests go out: the shared HTTP session, or a stand-in in tests.
     var transport: Transport = { try await HTTP.loadResponse($0) }
     /// How long a read that dropped waits before going again.
@@ -416,26 +674,29 @@ struct NetworkClient: Sendable {
 
     // MARK: Joining and signing in
 
-    /// Asks to join. The Farcaster picture isn't sent: once signed in, the app uploads it itself
-    /// (`setFarcasterPicture`), so the network fetches nothing.
+    /// Asks to join.
     /// `push` is where this device hears from the network, so a waiting request hears it's in. A
     /// network that won't use that relay turns the join down having changed nothing, so it goes again
     /// without `push`.
-    static func join(host: String, device: NetworkDevice, invite: String?, push: PushTarget? = nil,
-                     transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> NetworkMembership {
-        try await joinTellingPush(host: host, device: device, invite: invite, push: push, transport: transport).membership
+    /// Returns the membership, and whether the network took `push`.
+    static func joinTellingPush(host: String, device: NetworkDevice, invite: String?, push: PushTarget?,
+                                transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> (membership: NetworkMembership, pushTaken: Bool) {
+        try await joinTellingPush(host: host, signer: device.signer, invite: invite, push: push, transport: transport)
     }
 
-    /// `join`, and whether the network took `push`.
-    static func joinTellingPush(host: String, device: NetworkDevice, invite: String?, push: PushTarget?,
+    /// The same, with whichever key approves this device's network keys there: the Farcaster device
+    /// key, or a key the network took itself (`NetworkDeviceSigner`), which then goes with the
+    /// membership, since it's this network's alone.
+    static func joinTellingPush(host: String, signer: NetworkDeviceSigner, invite: String?, push: PushTarget?,
                                 transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> (membership: NetworkMembership, pushTaken: Bool) {
         let key = Curve25519.Signing.PrivateKey()
         let issued = Int64(Date.now.timeIntervalSince1970)
-        let text = NetworkMessages.networkKeyText(host: host, fid: device.fid, networkKey: key.publicKey.rawRepresentation, issued: issued)
-        let approval = try device.signingKey.signature(for: Data(text.utf8)).hex
-        var membership = NetworkMembership(host: host, fid: device.fid, key: key.rawRepresentation, issued: issued,
+        let text = NetworkMessages.networkKeyText(host: host, fid: signer.fid, networkKey: key.publicKey.rawRepresentation, issued: issued)
+        let approval = try signer.signingKey.signature(for: Data(text.utf8)).hex
+        var membership = NetworkMembership(host: host, fid: signer.fid, key: key.rawRepresentation, issued: issued,
                                            approval: approval, status: .pending)
-        var body = try joinBody(device: device, networkKey: key.publicKey.rawRepresentation, issued: issued, approval: approval)
+        if signer.custody == nil { membership.ownDeviceKey = signer.key }
+        var body = try joinBody(signer: signer, networkKey: key.publicKey.rawRepresentation, issued: issued, approval: approval)
         if let invite { body["invite"] = invite }
         let client = NetworkClient(membership: membership, transport: transport)
         let (status, taken) = try await client.sendJoin(body, push: push)
@@ -449,49 +710,99 @@ struct NetworkClient: Sendable {
     /// network took `push`.
     static func addPush(_ push: PushTarget, to membership: NetworkMembership, device: NetworkDevice,
                         transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> Bool {
+        try await addPush(push, to: membership, signer: device.signer, transport: transport)
+    }
+
+    static func addPush(_ push: PushTarget, to membership: NetworkMembership, signer: NetworkDeviceSigner,
+                        transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> Bool {
         let key = try membership.signingKey.publicKey.rawRepresentation
         let issued = Int64(Date.now.timeIntervalSince1970)
-        let text = NetworkMessages.networkKeyText(host: membership.host, fid: device.fid, networkKey: key, issued: issued)
-        let approval = try device.signingKey.signature(for: Data(text.utf8)).hex
-        let body = try joinBody(device: device, networkKey: key, issued: issued, approval: approval)
+        let text = NetworkMessages.networkKeyText(host: membership.host, fid: signer.fid, networkKey: key, issued: issued)
+        let approval = try signer.signingKey.signature(for: Data(text.utf8)).hex
+        let body = try joinBody(signer: signer, networkKey: key, issued: issued, approval: approval)
         return try await NetworkClient(membership: membership, transport: transport).sendJoin(body, push: push).pushTaken
     }
 
-    private static func joinBody(device: NetworkDevice, networkKey: Data, issued: Int64, approval: String) throws -> [String: Any] {
-        [
-            "fid": device.fid,
-            "deviceKey": try device.signingKey.publicKey.rawRepresentation.hex,
-            "deviceApproval": ["issuedAt": device.issuedAt, "signature": device.signature],
+    /// Approves a key a browser holds (docs/NETWORK.md, Browsers): the join this device sends for
+    /// itself, with the browser's key as the network key, which this device's key signs for, and the
+    /// browser's name as `label`. Nothing about this device changes, and no `push` goes, since the
+    /// browser isn't where this device hears from the network. Returns where the account stands there.
+    /// What the network turns down is thrown in its own words, a `401` too: for a join it means a
+    /// clock that's off or a device signed out, not a session that ended.
+    static func approveBrowser(_ link: BrowserLink, device: NetworkDevice, now: Date = .now,
+                               transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> NetworkMembership.Status {
+        try await approveBrowser(link, signer: device.signer, now: now, transport: transport)
+    }
+
+    static func approveBrowser(_ link: BrowserLink, signer: NetworkDeviceSigner, now: Date = .now,
+                               transport: @escaping Transport = { try await HTTP.loadResponse($0) }) async throws -> NetworkMembership.Status {
+        let issued = Int64(now.timeIntervalSince1970)
+        let text = NetworkMessages.networkKeyText(host: link.host, fid: signer.fid, networkKey: link.key, issued: issued)
+        let approval = try signer.signingKey.signature(for: Data(text.utf8)).hex
+        var body = try joinBody(signer: signer, networkKey: link.key, issued: issued, approval: approval)
+        body["label"] = link.shownName
+        if let invite = link.invite { body["invite"] = invite }
+        let nobody = NetworkMembership(host: link.host, fid: signer.fid, key: Data(), issued: 0, approval: "", status: .pending)
+        let (data, response) = try await NetworkClient(membership: nobody, transport: transport).send("POST", "join", json: body, token: nil)
+        struct Answer: Decodable { let status: NetworkMembership.Status?; let message: String? }
+        let answer = try? JSONDecoder().decode(Answer.self, from: data)
+        guard (200..<300).contains(response.statusCode) else {
+            throw NetworkError.server(status: response.statusCode, message: answer?.message ?? "The network answered \(response.statusCode).")
+        }
+        guard let status = answer?.status else { throw unreadable }
+        return status
+    }
+
+    /// A join's body. A key the network took itself sends no `deviceApproval`, which only a custody
+    /// address signs (docs/NETWORK.md, Accounts).
+    private static func joinBody(signer: NetworkDeviceSigner, networkKey: Data, issued: Int64, approval: String) throws -> [String: Any] {
+        var body: [String: Any] = [
+            "fid": signer.fid,
+            "deviceKey": try signer.signingKey.publicKey.rawRepresentation.hex,
             "networkKey": networkKey.hex,
             "networkApproval": ["issued": issued, "signature": approval],
         ]
+        if let custody = signer.custody { body["deviceApproval"] = ["issuedAt": custody.issuedAt, "signature": custody.signature] }
+        return body
     }
 
-    private func sendJoin(_ body: [String: Any], push: PushTarget?) async throws -> (status: NetworkMembership.Status, pushTaken: Bool) {
-        struct Answer: Decodable { let status: NetworkMembership.Status }
+    /// What the network turns down is thrown as a `NetworkRefusal`, with its code and words, so a caller
+    /// can tell the network's own answers (a device signed out, an unknown network key, refused) from
+    /// anything else that answers with a status, such as a page in front of the network.
+    func sendJoin(_ body: [String: Any], push: PushTarget?) async throws -> (status: NetworkMembership.Status, pushTaken: Bool) {
         if let push {
             do {
-                let answer: Answer = try await call("POST", "join", json: body.merging(["push": push.joinFields]) { $1 }, signedIn: false)
-                return (answer.status, true)
-            } catch NetworkError.server(status: 400, _) {}
+                return (try await postJoin(body.merging(["push": push.joinFields]) { $1 }), true)
+            } catch let refusal as NetworkRefusal where refusal.status == 400 {}
         }
-        let answer: Answer = try await call("POST", "join", json: body, signedIn: false)
-        return (answer.status, false)
+        return (try await postJoin(body), false)
     }
 
-    /// What a network's invite page shows for `code`, or nil when the network doesn't know the code.
-    /// It sends nothing about this device or account, so the app can show it before anything is sent.
-    static func invite(host: String, code: String) async throws -> NetworkInvite? {
+    private func postJoin(_ body: [String: Any]) async throws -> NetworkMembership.Status {
+        struct Answer: Decodable { let status: NetworkMembership.Status }
+        let (data, response) = try await send("POST", "join", json: body, token: nil)
+        guard (200..<300).contains(response.statusCode) else { throw NetworkRefusal(status: response.statusCode, data: data) }
+        guard let answer = try? JSONDecoder().decode(Answer.self, from: data) else { throw Self.unreadable }
+        return answer.status
+    }
+
+    /// What a network's invite page shows for `code`, or why it can't let anyone in. It sends nothing
+    /// about this device or account, so the app can show it before anything is sent.
+    static func invite(host: String, code: String) async throws -> InviteLookup {
         // Only the characters invite codes are made of, so a code can't reach another path.
-        guard !code.isEmpty, code.count <= 128,
-              code.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII || "-._~".unicodeScalars.contains($0) })
-        else { return nil }
+        guard InviteLink.isCode(code) else { return .unknown }
         let nobody = NetworkMembership(host: host, fid: 0, key: Data(), issued: 0, approval: "", status: .pending)
         let (data, response) = try await NetworkClient(membership: nobody).send("GET", "invites/\(code)", token: nil)
         let status = response.statusCode
         switch status {
-        case 200: return try NetworkInvite(data: data)
-        case 404: return nil
+        case 200: return .live(try NetworkInvite(data: data))
+        case 404:
+            struct Problem: Decodable { let code: String? }
+            switch (try? JSONDecoder().decode(Problem.self, from: data))?.code {
+            case "invite-used": return .used
+            case "invite-expired": return .expired
+            default: return .unknown
+            }
         default: throw Self.error(status: status, data: data)
         }
     }
@@ -518,8 +829,16 @@ struct NetworkClient: Sendable {
             updated.token = session.token
             updated.expires = session.expires
         case 202: updated.status = .pending
-        case 403: updated.status = .refused
-        default: throw Self.error(status: status, data: data)
+        default:
+            let refusal = NetworkRefusal(status: status, data: data)
+            // Only the network's own refusal ends a membership: a page in front of it can answer 403 too.
+            if refusal.isRefused {
+                updated.status = .refused
+            } else {
+                // A 401 keeps the network's code and words: a clock that's off, an unknown network key
+                // (`NetworkKeyRepair`), or a device signed out are different things to do.
+                throw refusal
+            }
         }
         return updated
     }
@@ -534,18 +853,48 @@ struct NetworkClient: Sendable {
         return info
     }
 
+    struct Tagged<Value: Sendable>: Sendable {
+        let value: Value
+        let etag: String?
+        let unchanged: Bool
+    }
+
+    typealias ActivityPageValue = (items: [NetworkActivity.Item], inbox: [NetworkInboxItem], browsers: [NetworkBrowserNote], joins: [NetworkJoin])
+
     /// Posts and replies, newest first. A network from before replies showed in the feed ignores the
     /// question and sends posts alone.
     func feed() async throws -> [NetworkPost] {
-        struct Page: Decodable { let posts: [NetworkPost] }
-        let page: Page = try await call("GET", "feed", query: [URLQueryItem(name: "replies", value: "1")])
-        return NetworkPost.kept(page.posts, limit: NetworkLimits.page)
+        try await feedTagged().value
+    }
+
+    func feedTagged() async throws -> Tagged<[NetworkPost]> {
+        struct Page: Decodable, Sendable { let posts: [NetworkPost] }
+        let result: Tagged<Page> = try await callTagged("GET", "feed", query: [URLQueryItem(name: "replies", value: "1")])
+        return Tagged(value: NetworkPost.kept(result.value.posts, limit: NetworkLimits.page),
+                      etag: result.etag, unchanged: result.unchanged)
+    }
+
+    /// The feed one conversation an item, as iPhone shows it (docs/FEED-THREADING.md). A network from
+    /// before then ignores the question and answers as `feed()` does, each post and reply its own item.
+    /// Who joined is in Activity (`activityPage(joins:)`), not here.
+    func threads() async throws -> NetworkFeedPage {
+        try await threadsTagged().value
+    }
+
+    func threadsTagged() async throws -> Tagged<NetworkFeedPage> {
+        struct Page: Decodable, Sendable { let items: [NetworkThread]?; let posts: [NetworkPost]? }
+        let result: Tagged<Page> = try await callTagged("GET", "feed", query: [
+            URLQueryItem(name: "threads", value: "1"),
+            URLQueryItem(name: "replies", value: "1")
+        ])
+        return Tagged(value: NetworkFeedPage(threads: NetworkThread.page(items: result.value.items, posts: result.value.posts)),
+                      etag: result.etag, unchanged: result.unchanged)
     }
 
     /// A post and its replies, oldest first. Replies come a page at a time, newest page first (200 to
     /// a page since round seven), so this follows `next` back for the older ones, up to the limit.
     func thread(_ hash: String) async throws -> (post: NetworkPost, replies: [NetworkPost]) {
-        struct Thread: Decodable { let post: NetworkPost; let replies: [NetworkPost]; let next: String? }
+        struct Thread: Decodable, Sendable { let post: NetworkPost; let replies: [NetworkPost]; let next: String? }
         let thread: Thread = try await call("GET", "posts/\(hash)")
         guard thread.post.fitsLimits else { throw Self.unreadable }
         var replies = thread.replies
@@ -562,13 +911,116 @@ struct NetworkClient: Sendable {
 
     /// Replies to you and mentions of you, newest first. With `likes`, likes on your posts and replies
     /// too, one item a post, placed by its newest like. Only iPhone shows likes so far, so only it asks.
-    func activity(likes: Bool = false) async throws -> [NetworkActivity.Item] {
-        let page: NetworkActivity = try await call("GET", "activity", query: likes ? [URLQueryItem(name: "likes", value: "1")] : [])
-        return page.items.prefix(NetworkLimits.page).filter { $0.fitsLimits && (likes || !$0.isLike) }
+    /// With `likes` and `quotes`, likes on your posts and posts quoting yours too. A network from before
+    /// quotes leaves those out. With `likes` and `stories`, likes on your live stories too, whose post
+    /// says `"story": true`; without it, none come.
+    func activity(likes: Bool = false, quotes: Bool = false, stories: Bool = false) async throws -> [NetworkActivity.Item] {
+        try await activityPage(likes: likes, quotes: quotes, stories: stories).items
+    }
+
+    /// Activity as `activity` reads it, and with `inbox`, for an admin, the newest errors from members'
+    /// apps and feedback copies too. A network from before them, or a member, sends none. With
+    /// `browsers`, the browsers signed in to this account in the last 30 days, signed-out ones too,
+    /// newest first. A network from before them sends none. With `joins`, who joined, newest first; a
+    /// network from before November 27, 2026 sends none.
+    func activityPage(likes: Bool = false, quotes: Bool = false, stories: Bool = false, inbox: Bool = false,
+                      browsers: Bool = false, joins: Bool = false) async throws -> ActivityPageValue {
+        try await activityPageTagged(likes: likes, quotes: quotes, stories: stories, inbox: inbox,
+                                     browsers: browsers, joins: joins).value
+    }
+
+    func activityPageTagged(likes: Bool = false, quotes: Bool = false, stories: Bool = false, inbox: Bool = false,
+                            browsers: Bool = false, joins: Bool = false) async throws -> Tagged<ActivityPageValue> {
+        // Replies to your stories come with `stories`, whatever `likes` says.
+        let asked: [(name: String, on: Bool)] = [("likes", likes), ("quotes", quotes), ("stories", likes && stories),
+                                                 ("storyreplies", stories),
+                                                 ("inbox", inbox), ("browsers", browsers), ("joins", joins)]
+        let query = asked.filter(\.on).map { URLQueryItem(name: $0.name, value: "1") }
+        let result: Tagged<NetworkActivity> = try await callTagged("GET", "activity", query: query)
+        let page = result.value
+        let items = page.items.prefix(NetworkLimits.page).filter {
+            $0.fitsLimits && (likes || !$0.isLike) && (quotes || $0.kind != "quote") && (stories && $0.isLike || !$0.post.isStory)
+                && (stories || !$0.isStoryReply)
+        }
+        let value: ActivityPageValue = (
+            items,
+            inbox ? (page.inbox ?? []).prefix(NetworkLimits.page).filter(\.fitsLimits) : [],
+            browsers ? (page.browsers ?? []).prefix(NetworkLimits.browsers).filter(\.fitsLimits) : [],
+            joins ? NetworkJoin.kept(page.joins ?? []) : []
+        )
+        return Tagged(value: value, etag: result.etag, unchanged: result.unchanged)
+    }
+
+    // MARK: Stories
+
+    /// Live stories by person, you first (`GET /stories`). Kept with its ETag, so a poll that finds
+    /// nothing new costs the network one row. Only where the network says `"stories": true`.
+    func stories() async throws -> [NetworkStoryPerson] {
+        try await storiesTagged().value
+    }
+
+    func storiesTagged() async throws -> Tagged<[NetworkStoryPerson]> {
+        struct Page: Decodable, Sendable { let people: [NetworkStoryPerson] }
+        let result: Tagged<Page> = try await callTagged("GET", "stories")
+        return Tagged(value: NetworkStories.kept(result.value.people), etag: result.etag, unchanged: result.unchanged)
+    }
+
+    // MARK: Lobby
+
+    /// `GET /lobby`: the last six hours' lines after `after`, and who's here. `here` counts you among them,
+    /// for the open room; Home's bar asks without it. Only where the network says `"lobby": true`.
+    func lobby(after: Int64, here: Bool) async throws -> NetworkLobbyPage {
+        var query = [URLQueryItem(name: "after", value: String(after))]
+        if here { query.append(URLQueryItem(name: "here", value: "1")) }
+        return try await call("GET", "lobby", query: query)
+    }
+
+    /// `POST /lobby`: one line, gone in six hours.
+    func sayInLobby(_ text: String) async throws -> NetworkLobbyLine {
+        try await call("POST", "lobby", json: ["text": text])
+    }
+
+    /// `GET /lobby/live`: the Lobby's live room, a WebSocket that says "new" whenever the room changes, so
+    /// the app reads `lobby` then, and "pong" to a "ping". Only where the network says `"lobbyLive": true`.
+    /// Not started: the caller resumes it, and cancels it when the room closes.
+    func lobbyLive() throws -> URLSessionWebSocketTask {
+        guard let token = membership.token else { throw NetworkError.notSignedIn }
+        var address = URLComponents(url: base.appending(path: "lobby/live"), resolvingAgainstBaseURL: false)!
+        address.scheme = address.scheme == "http" ? "ws" : "wss"
+        var request = URLRequest(url: address.url!)
+        Self.identify(&request)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        return URLSession.shared.webSocketTask(with: request)
+    }
+
+    /// You watched a story, for its author's Seen by. Your own records nothing.
+    func markSeen(_ hash: String) async throws {
+        try await expectNoContent("POST", "stories/\(hash)/seen")
+    }
+
+    /// Who liked a post, newest first: a page of Liked by, or with `limit` just the newest few.
+    func likers(of hash: String, cursor: String? = nil, limit: Int? = nil) async throws -> NetworkLikers {
+        var query: [URLQueryItem] = []
+        if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
+        if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
+        let page: NetworkLikers = try await call("GET", "posts/\(hash)/likes", query: query)
+        return page.kept
+    }
+
+    /// Who watched one of your stories, newest first, and whether each liked it.
+    func views(of hash: String) async throws -> NetworkStoryViews {
+        let views: NetworkStoryViews = try await call("GET", "stories/\(hash)/views")
+        return views.kept
+    }
+
+    /// How a network key that signed a post was approved (`GET /keys/{key}`), so the app can check the
+    /// post back to its author's custody address.
+    func keyApproval(_ key: String) async throws -> NetworkKeyApproval {
+        try await call("GET", "keys/\(key)")
     }
 
     func members() async throws -> [NetworkMember] {
-        struct Members: Decodable { let members: [NetworkMember] }
+        struct Members: Decodable, Sendable { let members: [NetworkMember] }
         let members: Members = try await call("GET", "members")
         return members.members.prefix(NetworkLimits.members).filter(\.fitsLimits)
     }
@@ -621,9 +1073,32 @@ struct NetworkClient: Sendable {
         try await expectNoContent("POST", "leave")
     }
 
+    /// `POST /errors`: one line the app showed, for the network's admin. Its own failure tells no one.
+    func reportError(_ failure: NetworkFailure) async throws {
+        var body: [String: Any] = ["message": failure.message]
+        if let request = failure.request { body["request"] = request }
+        if let status = failure.status { body["status"] = status }
+        try await expectNoContent("POST", "errors", json: body)
+    }
+
     /// Ends the session this token belongs to, and no other. The device keeps its keys.
     func endSession() async throws {
         try await expectNoContent("DELETE", "session")
+    }
+
+    /// `DELETE /me/keys/{key}`: ends one of this account's own keys here for good, which signs out the
+    /// browser that holds it. A key the network says isn't a live one of yours (`no-own-key`) was ended
+    /// already, as from another device, which is what was asked.
+    func endKey(_ key: String) async throws {
+        if membership.token == nil { throw NetworkError.notSignedIn }
+        guard BrowserLink.key(key) != nil else { throw Self.unreadable }
+        let path = "me/keys/\(key.lowercased())"
+        let (data, response) = try await send("DELETE", path, token: membership.token)
+        struct Code: Decodable { let code: String? }
+        if response.statusCode == 404, (try? JSONDecoder().decode(Code.self, from: data))?.code == "no-own-key" { return }
+        guard (200..<300).contains(response.statusCode) else {
+            throw told(Self.error(status: response.statusCode, data: data), "DELETE", path)
+        }
     }
 
     func mute(_ fid: UInt64, _ muted: Bool) async throws {
@@ -670,15 +1145,9 @@ struct NetworkClient: Sendable {
         try Self.fitting(await call("PATCH", "me", json: ["displayName": displayName, "bio": bio]))
     }
 
-    /// An uploaded picture's ID, or "farcaster" to go back to the Farcaster picture.
+    /// An uploaded picture's ID.
     func setAvatar(_ avatar: String) async throws -> NetworkMember {
         try Self.fitting(await call("PATCH", "me", json: ["avatar": avatar]))
-    }
-
-    /// The Farcaster picture, which this app downloaded and uploaded (`upload`), so the network
-    /// needn't fetch it.
-    func setFarcasterPicture(_ id: String) async throws -> NetworkMember {
-        try Self.fitting(await call("PATCH", "me", json: ["farcasterPicture": id]))
     }
 
     private static func fitting(_ member: NetworkMember) throws -> NetworkMember {
@@ -709,23 +1178,67 @@ struct NetworkClient: Sendable {
 
     /// Admins only: how many people are waiting to join.
     func waitingRequests() async throws -> Int {
-        struct Request: Decodable { let status: String }
-        struct Requests: Decodable { let requests: [Request] }
+        struct Request: Decodable, Sendable { let status: String }
+        struct Requests: Decodable, Sendable { let requests: [Request] }
         let answer: Requests = try await call("GET", "admin/requests")
         return answer.requests.filter { $0.status == "pending" }.count
     }
 
-    // MARK: Requests
-
-    private func expectNoContent(_ method: String, _ path: String, json: [String: Any]? = nil) async throws {
-        if membership.token == nil { throw NetworkError.notSignedIn }
-        let (data, response) = try await send(method, path, json: json, token: membership.token)
-        guard (200..<300).contains(response.statusCode) else { throw Self.error(status: response.statusCode, data: data) }
+    func invites() async throws -> [NetworkAdminInvite] {
+        struct Invites: Decodable, Sendable { let invites: [NetworkAdminInvite] }
+        let answer: Invites = try await call("GET", "admin/invites")
+        return answer.invites
     }
 
-    private func call<Answer: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], json: [String: Any]? = nil,
+    /// One use, by anyone, until `expires`.
+    func createInvite(expires: Int64) async throws -> NetworkAdminInvite {
+        try await call("POST", "admin/invites", json: ["uses": 1, "expires": expires])
+    }
+
+    func revokeInvite(_ code: String) async throws {
+        guard InviteLink.isCode(code) else { return }
+        try await expectNoContent("DELETE", "admin/invites/\(code)")
+    }
+
+    // MARK: Requests
+
+    func expectNoContent(_ method: String, _ path: String, json: [String: Any]? = nil) async throws {
+        if membership.token == nil { throw NetworkError.notSignedIn }
+        let (data, response) = try await send(method, path, json: json, token: membership.token)
+        guard (200..<300).contains(response.statusCode) else {
+            throw told(Self.error(status: response.statusCode, data: data), method, path)
+        }
+    }
+
+    /// `error`, once `onError` has heard it, when it's one the network's admin should: the network said
+    /// something went wrong, or sent what the app couldn't read. A session that ended is signed in again,
+    /// a removed member and an old build can't report, and an error about reporting would go round.
+    func told(_ error: NetworkError, _ method: String, _ path: String) -> NetworkError {
+        guard let onError, path != "errors", let (status, message) = error.answered, status != 426 else { return error }
+        onError(NetworkFailure(message: message, request: "\(method) /\(path)", status: status == 0 ? nil : status))
+        return error
+    }
+
+    func call<Answer: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], json: [String: Any]? = nil,
                                          bytes: Data? = nil, contentType: String? = nil, headers: [String: String] = [:],
                                          signedIn: Bool = true) async throws -> Answer {
+        try await performCall(method, path, query: query, json: json, bytes: bytes, contentType: contentType,
+                              headers: headers, signedIn: signedIn).answer
+    }
+
+    func callTagged<Answer: Decodable & Sendable>(_ method: String, _ path: String, query: [URLQueryItem] = [],
+                                                  json: [String: Any]? = nil, bytes: Data? = nil, contentType: String? = nil,
+                                                  headers: [String: String] = [:], signedIn: Bool = true) async throws -> Tagged<Answer> {
+        let result: (answer: Answer, etag: String?, unchanged: Bool) = try await performCall(
+            method, path, query: query, json: json, bytes: bytes, contentType: contentType,
+            headers: headers, signedIn: signedIn
+        )
+        return Tagged(value: result.answer, etag: result.etag, unchanged: result.unchanged)
+    }
+
+    private func performCall<Answer: Decodable>(_ method: String, _ path: String, query: [URLQueryItem], json: [String: Any]?,
+                                                bytes: Data?, contentType: String?, headers: [String: String],
+                                                signedIn: Bool) async throws -> (answer: Answer, etag: String?, unchanged: Bool) {
         if signedIn && membership.token == nil { throw NetworkError.notSignedIn }
         // A signed-in read is kept by its address, for this account on this network.
         let address = method == "GET" && signedIn ? "\(membership.fid)@\(membership.host)/\(path)?\(query.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))" : nil
@@ -734,47 +1247,68 @@ struct NetworkClient: Sendable {
         if let kept { headers["if-none-match"] = kept.etag }
         let (sent, response) = try await send(method, path, query: query, json: json, bytes: bytes, contentType: contentType,
                                               headers: headers, token: signedIn ? membership.token : nil)
-        let data: Data
         if response.statusCode == 304, let kept {
-            // Unchanged since the kept copy, which the network didn't send again.
-            data = kept.data
-        } else if (200..<300).contains(response.statusCode) {
-            data = sent
-        } else {
-            throw Self.error(status: response.statusCode, data: sent)
+            // Unchanged since the kept copy: return the already-decoded value without running JSONDecoder again.
+            if let cached = kept.decoded as? Answer {
+                return (cached, kept.etag, true)
+            }
+            let answer: Answer = try decodeAnswer(from: kept.data, address: address, method: method, path: path)
+            if let address {
+                answers.keep(address, etag: kept.etag, data: kept.data, decoded: answer)
+            }
+            return (answer, kept.etag, true)
         }
-        let answer: Answer
-        do {
-            answer = try JSONDecoder().decode(Answer.self, from: data)
-        } catch {
-            if let address { answers.forget(address) }
-            throw Self.unreadable
+        guard (200..<300).contains(response.statusCode) else {
+            throw told(Self.error(status: response.statusCode, data: sent), method, path)
         }
-        if let address, response.statusCode == 200, let etag = response.value(forHTTPHeaderField: "etag") {
-            answers.keep(address, etag: etag, data: data)
+        let answer: Answer = try decodeAnswer(from: sent, address: address, method: method, path: path)
+        let etag = response.statusCode == 200 ? response.value(forHTTPHeaderField: "etag") : nil
+        if let address, let etag {
+            answers.keep(address, etag: etag, data: sent, decoded: answer)
         }
-        return answer
+        return (answer, etag, false)
     }
 
-    private static let unreadable = NetworkError.server(status: 0, message: "The network sent something Fatline couldn’t read.")
+    private func decodeAnswer<Answer: Decodable>(from data: Data, address: String?, method: String, path: String) throws -> Answer {
+        do {
+            return try JSONDecoder().decode(Answer.self, from: data)
+        } catch {
+            if let address { answers.forget(address) }
+            throw told(Self.unreadable, method, path)
+        }
+    }
+
+    static let unreadable = NetworkError.server(status: 0, message: "The network sent something Fatline couldn’t read.")
 
     /// Which app and version this is, such as `mac/0.3.91`, so a network can ask old builds to update.
     static let appHeader: String = {
-        #if os(macOS)
-        let platform = "mac"
-        #else
         let platform = "iphone"
-        #endif
         return "\(platform)/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0")"
     }()
 
-    private func send(_ method: String, _ path: String, query: [URLQueryItem] = [], json: [String: Any]? = nil, bytes: Data? = nil,
+    /// What this app can show that older builds can't, so a network sends it only to apps that can:
+    /// feedback's replies, which aren't signed (design/feedback-replies-plan.md). iPhone only: the Mac's
+    /// development is on hold, so it says nothing and never gets one.
+    static let featuresHeader: String? = {
+        // `left-farcaster`: this build takes a network's word once it has left Farcaster, so a network that
+        // has doesn't ask it to update (docs/NETWORK.md, Leaving Farcaster). `lobby-6h`: this build takes a
+        // Lobby line's end as the network sends it, so it gets lines that last six hours (`NetworkLobby.kept`).
+        "feedback-replies,left-farcaster,lobby-6h"
+    }()
+
+    /// Names the app on a request to a network, and on iPhone what it can show (`featuresHeader`).
+    static func identify(_ request: inout URLRequest) {
+        request.setValue(appHeader, forHTTPHeaderField: "fatline-app")
+        if let featuresHeader { request.setValue(featuresHeader, forHTTPHeaderField: "fatline-features") }
+    }
+
+    func send(_ method: String, _ path: String, query: [URLQueryItem] = [], json: [String: Any]? = nil, bytes: Data? = nil,
                       contentType: String? = nil, headers: [String: String] = [:], token: String?) async throws -> (Data, HTTPURLResponse) {
         let url = base.appending(path: path)
         var request = URLRequest(url: query.isEmpty ? url : url.appending(queryItems: query), cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: bytes.map { $0.count > 1_000_000 ? 120 : 30 } ?? 30)
         request.httpMethod = method
-        request.setValue(Self.appHeader, forHTTPHeaderField: "fatline-app")
+        Self.identify(&request)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization") }
         if let json {
@@ -807,11 +1341,12 @@ struct NetworkClient: Sendable {
         }
     }
 
-    private static func error(status: Int, data: Data) -> NetworkError {
-        struct Problem: Decodable { let message: String?; let status: String? }
+    static func error(status: Int, data: Data) -> NetworkError {
+        struct Problem: Decodable { let message: String?; let status: String?; let code: String? }
         let problem = try? JSONDecoder().decode(Problem.self, from: data)
         if status == 401 { return .notSignedIn }
         if status == 403, problem?.status == "refused" { return .refused }
+        if status == 429, problem?.code == "daily-limit", let message = problem?.message { return .dailyLimit(message: message) }
         return .server(status: status, message: problem?.message ?? "The network answered \(status).")
     }
 }

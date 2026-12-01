@@ -47,6 +47,7 @@ enum LaunchLog {
     /// At most this many of a launch's notable events go in a report.
     nonisolated static let reportLimit = 10
 
+    private nonisolated static let writeQueue = DispatchQueue(label: "tech.fatline.launch-log", qos: .utility)
     private static let lastBuildKey = "launchLogLastBuild" + DevProfile.suffix
     private static let started = Date.now
     private static var events: [LaunchEvent] = load()
@@ -61,10 +62,11 @@ enum LaunchLog {
     /// Called once as the app starts. Notes the build, and whether it's the first launch since an update.
     static func opened() {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        if let last = UserDefaults.standard.string(forKey: lastBuildKey), last != build { updatedFrom = last }
-        UserDefaults.standard.set(build, forKey: lastBuildKey)
+        let last = UserDefaults.standard.string(forKey: lastBuildKey)
+        if let last, last != build { updatedFrom = last }
+        if last != build { UserDefaults.standard.set(build, forKey: lastBuildKey) }
         record(.info, "Opened", updatedFrom.map { "Build \(build), first launch after \($0)" } ?? "Build \(build)")
-        flush()
+        saveAsync()
     }
 
     static func record(_ outcome: LaunchEvent.Outcome, _ title: String, _ detail: String = "", scope: String? = nil) {
@@ -124,7 +126,9 @@ enum LaunchLog {
     static func flush() {
         saveTask?.cancel()
         saveTask = nil
-        save()
+        let snapshot = events
+        let target = file
+        writeQueue.sync { write(snapshot, to: target) }
     }
 
     private static func scheduleSave() {
@@ -132,14 +136,22 @@ enum LaunchLog {
         saveTask = Task {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             saveTask = nil
-            save()
+            saveAsync()
         }
     }
 
-    private static func save() {
+    private static func saveAsync() {
+        saveTask?.cancel()
+        saveTask = nil
+        let snapshot = events
+        let target = file
+        writeQueue.async { write(snapshot, to: target) }
+    }
+
+    private nonisolated static func write(_ snapshot: [LaunchEvent], to target: URL) {
         do {
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(events).write(to: file, options: .atomic)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(snapshot).write(to: target, options: .atomic)
         } catch {
             // The log is a help, not a record: a failed write loses a few events and nothing else.
         }

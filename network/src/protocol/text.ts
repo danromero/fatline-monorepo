@@ -2,8 +2,22 @@
 export const MAX_CHARACTERS = 280;
 export const MAX_TEXT_BYTES = 1024;
 export const MAX_MENTIONS = 10;
-export const MAX_EMBEDS = 2;
+/** A post's attachments: up to 10 pictures, and up to 2 links or quoted posts besides. */
+export const MAX_PICTURES = 10;
+export const MAX_LINKS = 2;
+export const MAX_EMBEDS = MAX_PICTURES + MAX_LINKS;
 export const MAX_URL_BYTES = 256;
+
+/**
+ * Stories (docs/NETWORK.md, Stories): a post whose `parent_url` is STORY_MARK, live for STORY_SECONDS
+ * after its timestamp. One line of up to MAX_STORY_CHARACTERS, one picture, or both. Only on a network
+ * that turned them on.
+ */
+export const STORY_MARK = "fatline:story";
+export const MAX_STORY_CHARACTERS = 140;
+export const STORY_SECONDS = 24 * 60 * 60;
+/** Live stories a member can have at once. */
+export const MAX_LIVE_STORIES = 20;
 
 const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
 

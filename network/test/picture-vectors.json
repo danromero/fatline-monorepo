@@ -1,0 +1,122 @@
+{
+  "about": "Generated pictures, as docs/NETWORK.md (Pictures) describes: input is the username lowercased, or the member number in decimal; hash is FNV-1a 32-bit over its UTF-8 bytes; hueA = hash % 360; hueB = (hueA + 30 + ((hash >>> 9) % 60)) % 360; start = hsl(hueA, 62%, 54%) and end = hsl(hueB, 58%, 36%) in sRGB, each channel rounded to the nearest integer; letter is the input's first character, uppercased. The network's tests and the apps' share these.",
+  "vectors": [
+    {
+      "input": "ada",
+      "hash": 943263163,
+      "hueA": 163,
+      "hueB": 203,
+      "start": "#41D2A9",
+      "end": "#276891",
+      "letter": "A"
+    },
+    {
+      "input": "dwr",
+      "hash": 3912013722,
+      "hueA": 282,
+      "hueB": 323,
+      "start": "#A741D2",
+      "end": "#912768",
+      "letter": "D"
+    },
+    {
+      "input": "phil",
+      "hash": 1780026168,
+      "hueA": 48,
+      "hueB": 111,
+      "start": "#D2B541",
+      "end": "#379127",
+      "letter": "P"
+    },
+    {
+      "input": "lorem",
+      "hash": 3728242336,
+      "hueA": 256,
+      "hueB": 289,
+      "start": "#6841D2",
+      "end": "#7E2791",
+      "letter": "L"
+    },
+    {
+      "input": "magna",
+      "hash": 4142068509,
+      "hueA": 309,
+      "hueB": 36,
+      "start": "#D241BD",
+      "end": "#916627",
+      "letter": "M"
+    },
+    {
+      "input": "a",
+      "hash": 3826002220,
+      "hueA": 340,
+      "hueB": 30,
+      "start": "#D24171",
+      "end": "#915C27",
+      "letter": "A"
+    },
+    {
+      "input": "x-1",
+      "hash": 2530358397,
+      "hueA": 117,
+      "hueB": 173,
+      "start": "#48D241",
+      "end": "#279185",
+      "letter": "X"
+    },
+    {
+      "input": "averyverylongname-20",
+      "hash": 3059157550,
+      "hueA": 310,
+      "hueB": 37,
+      "start": "#D241BA",
+      "end": "#916827",
+      "letter": "A"
+    },
+    {
+      "input": "1000000000001",
+      "hash": 1089371567,
+      "hueA": 47,
+      "hueB": 95,
+      "start": "#D2B341",
+      "end": "#539127",
+      "letter": "1"
+    },
+    {
+      "input": "vitalik.eth",
+      "hash": 2200628780,
+      "hueA": 260,
+      "hueB": 293,
+      "start": "#7141D2",
+      "end": "#852791",
+      "letter": "V"
+    },
+    {
+      "input": "feedback",
+      "hash": 914662914,
+      "hueA": 114,
+      "hueB": 155,
+      "start": "#50D241",
+      "end": "#279165",
+      "letter": "F"
+    },
+    {
+      "input": "42",
+      "hash": 2279835011,
+      "hueA": 11,
+      "hueB": 63,
+      "start": "#D25C41",
+      "end": "#8C9127",
+      "letter": "4"
+    },
+    {
+      "input": "zoë",
+      "hash": 1125401212,
+      "hueA": 172,
+      "hueB": 211,
+      "start": "#41D2BF",
+      "end": "#275A91",
+      "letter": "Z"
+    }
+  ]
+}

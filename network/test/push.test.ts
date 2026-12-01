@@ -3,7 +3,7 @@ import { after, describe, test } from "node:test";
 import { NetworkClient } from "../client/client.ts";
 import { newPerson, TEST_PNG } from "../client/local.ts";
 import type { PushSettings } from "../src/protocol/api.ts";
-import { imageURL } from "../src/protocol/messages.ts";
+import { imageURL, makeStory } from "../src/protocol/messages.ts";
 import { toHex } from "../src/protocol/protobuf.ts";
 import { collapseFor, hourOf, open } from "../src/protocol/push.ts";
 import type { Note } from "../src/protocol/push.ts";
@@ -20,7 +20,8 @@ const relay = new FakeRelay();
 await relay.start();
 after(() => relay.stop());
 
-const fixture = useCabin({ PUSH_RELAYS: `https://push.example, ${relay.url}` });
+// Stories on, for replies to them; a story itself pushes nothing.
+const fixture = useCabin({ PUSH_RELAYS: `https://push.example, ${relay.url}`, STORIES: "on" });
 const { as } = fixture;
 
 /** Each device's key, by its handle. Handles are 22 characters, as the relay makes them. */
@@ -154,6 +155,51 @@ describe("notifications", () => {
     assert.deepEqual([notes.get("alice-phone")!.note.kind, notes.get("carol-phone")!.note.kind], ["mention", "mention"], "a mention, not a new post too");
   });
 
+  test("one person's note carries their face and the post's first picture, as paths this network signed", async () => {
+    const face = await as(bob).uploadImage(TEST_PNG, "image/png");
+    await as(bob).updateProfile({ avatar: face.id });
+    const question = await as(carol).post({ text: "Trail shots?" });
+    await heard();
+
+    const shot = await as(bob).uploadImage(TEST_PNG, "image/png");
+    const other = await as(bob).uploadImage(TEST_PNG, "image/png");
+    const embeds = [shot, other].map((picture) => ({ url: imageURL(fixture.network.host, picture.id) }));
+    await as(bob).reply({ fid: carol.fid, hash: question }, { text: "", embeds });
+    const { note } = (await heard()).get("carol-phone")!;
+    assert.equal(note.pictures, 2);
+    const path = (id: string, size: string) => new RegExp(`^/media/${id}/${size}\\?e=\\d+&s=[A-Za-z0-9_-]{43}$`);
+    assert.match(note.face!, path(face.id, "thumb"));
+    assert.match(note.picture!, path(shot.id, "display"), "the first picture");
+
+    // They load from this network as JPEG or PNG, which is all iOS attaches, and for a week.
+    const origin = `http://${fixture.network.host}`;
+    for (const link of [note.face!, note.picture!]) {
+      const loaded = await fetch(origin + link, { headers: { accept: "image/jpeg,image/png,image/gif" } });
+      assert.equal(loaded.status, 200);
+      assert.equal(loaded.headers.get("content-type"), "image/png");
+      await loaded.body?.cancel();
+    }
+    const expires = Number(new URL(origin + note.face!).searchParams.get("e"));
+    assert.ok(expires - now() > 6 * 24 * 3600 && expires - now() <= 7 * 24 * 3600, "about a week");
+
+    // Carol has no picture, so her note has no face, and a post without pictures has none either.
+    await as(carol).reply({ fid: carol.fid, hash: question }, { text: "@bob nice", handles: await handles(as(bob)) });
+    const mention = (await heard()).get("bob-phone")!.note;
+    assert.deepEqual([mention.kind, mention.face, mention.picture], ["mention", undefined, undefined]);
+
+    // An hour's first post is its author's. The second counts posts, so it's nobody's face.
+    await clearOfTheHour();
+    await as(alice).removePush();
+    await listen(as(alice), "alice-phone");
+    await as(bob).post({ text: "", embeds: [embeds[0]!] });
+    const first = (await heard()).get("alice-phone")!.note;
+    assert.deepEqual([first.count, first.face, first.picture], [1, note.face, note.picture]);
+    await as(bob).post({ text: "And another" });
+    const second = (await heard()).get("alice-phone")!.note;
+    assert.deepEqual([second.count, second.face, second.picture], [2, undefined, undefined]);
+    await as(bob).updateProfile({ avatar: "farcaster" });
+  });
+
   test("nothing from someone you muted, except a report", async () => {
     const people = await handles(as(bob));
     const plans = await as(carol).post({ text: "Plans" });
@@ -176,24 +222,27 @@ describe("notifications", () => {
     await as(carol).unmute(bob.fid);
   });
 
-  test("the admin hears a join request, and the request hears You're in through the push its join carried", async () => {
-    fixture.network.farcaster.add(frank);
-    const phone = await fixture.network.device(frank);
-    assert.equal(await phone.join(), "pending");
-    let notes = await heard();
+  test("the admin hears when someone joins with an invite", async () => {
+    const guest = newPerson("guest");
+    const code = await as(alice).createInvite({ note: "Guest" });
+    await fixture.network.open(guest, code.code);
+    const notes = await heard();
     assert.deepEqual(names(notes), ["alice-phone"]);
-    assert.deepEqual(notes.get("alice-phone")!.note, { v: 1, kind: "request", fid: frank.fid, username: "frank", text: "", pictures: 0, post: null, thread: null });
-
-    // The app asks iOS once Request sent shows, then sends the same join again with its push.
-    const handle = handleFor("frank-phone");
-    assert.equal(await phone.join({ push: { relay: relay.url, handle, key: newKey(handle) } }), "pending");
+    assert.deepEqual(notes.get("alice-phone")!.note, { v: 1, kind: "joined", fid: guest.fid, username: "guest", text: "", pictures: 0, post: null, thread: null });
+    await as(alice).removeMember(guest.fid);
+    await as(alice).unblock(guest.fid);
     await relay.quiet();
-    await as(alice).approve(frank.fid);
-    notes = await heard();
-    assert.deepEqual(names(notes), ["frank-phone"]);
-    assert.deepEqual(notes.get("frank-phone")!.note, { v: 1, kind: "approved", fid: frank.fid, username: "frank", text: "", pictures: 0, post: null, thread: null });
+  });
+
+  test("a new key's join can say where its device hears, which hears new posts twice a day until it chooses all", async () => {
+    await fixture.joined(frank, (await as(alice).createInvite()).code);
+    assert.equal((await heard()).get("alice-phone")!.note.kind, "joined");
+    const handle = handleFor("frank-phone");
+    const phone = NetworkClient.forNetwork(as(frank).identity, fixture.network.host);
+    assert.equal(await phone.join({ push: { relay: relay.url, handle, key: newKey(handle) } }), "approved");
     fixture.devices.set(frank.fid, phone);
     assert.equal(await phone.signIn(), "approved");
+    await relay.quiet();
 
     // Their device hears new posts twice a day, the default, until it chooses all posts.
     await as(bob).post({ text: "Welcome, frank" });
@@ -203,22 +252,19 @@ describe("notifications", () => {
     assert.deepEqual(names(await heard()), ["alice-phone", "frank-phone"]);
   });
 
-  test("a join naming a relay this network doesn't list is refused, and spends nothing", async () => {
-    const gina = newPerson(1401, "gina");
-    fixture.network.farcaster.add(gina);
-    const code = await as(alice).createInvite();
+  test("a join naming a relay this network doesn't list is refused, and adds nothing", async () => {
+    const opened = await fixture.network.open(newPerson("gina"), (await as(alice).createInvite()).code);
+    await heard();
     const handle = handleFor("gina-phone");
-    await rejects((await fixture.network.device(gina)).join({ invite: code.code, push: { relay: "https://elsewhere.example", handle, key: newKey(handle) } }),
-      400, /relay/);
-    assert.equal((await as(alice).invites()).find((invite) => invite.code === code.code)!.used, 0);
+    const phone = NetworkClient.forNetwork(opened.identity, fixture.network.host);
+    await rejects(phone.join({ push: { relay: "https://elsewhere.example", handle, key: newKey(handle) } }), 400, /relay/);
+    await rejects(phone.signIn(), 401, /doesn't know that key/);
     await relay.quiet();
   });
 
   test("the admin can turn off requests and reports, and never hears of their own report", async () => {
     await listen(as(alice), "alice-phone", { requests: false });
-    const hank = newPerson(1402, "hank");
-    fixture.network.farcaster.add(hank);
-    assert.equal(await (await fixture.network.device(hank)).join(), "pending");
+    await fixture.network.open(newPerson("hank"), (await as(alice).createInvite()).code);
     await relay.quiet();
 
     const post = await as(carol).post({ text: "Report me" });
@@ -314,9 +360,53 @@ describe("notifications", () => {
     await listen(as(erin), "erin-phone", { level: "all" });
     await as(alice).post({ text: "Erin hears this" });
     assert.deepEqual(names(await heard()), ["erin-phone"]);
-    // An account keeps its newest 10 network keys, so ten more from the same device drop the first.
-    for (let index = 0; index < 10; index++) assert.equal(await NetworkClient.forNetwork(as(erin).identity, fixture.network.host).join(), "approved");
+    // An account keeps 10 network keys, and of those someone is signed in with, the oldest goes first.
+    for (let index = 0; index < 10; index++) {
+      const again = NetworkClient.forNetwork(as(erin).identity, fixture.network.host);
+      assert.equal(await again.join(), "approved");
+      assert.equal(await again.signIn(), "approved");
+    }
     await as(alice).post({ text: "Erin's first key is gone" });
     await relay.quiet();
+  });
+
+  test("a member's join sent again by someone else, with a push of their own, hands them nothing", async () => {
+    // Alice's key has posted, so every member can read how it was approved (GET /keys/{key}): all of her join.
+    const key = toHex(as(alice).membership.networkKey.publicKey);
+    const approval = (await as(frank).keyApproval(key))!;
+    const handle = handleFor("thief-phone");
+    const replay = await fixture.network.fetch("/api/v1/join", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fid: approval.fid, deviceKey: approval.deviceKey, deviceApproval: approval.deviceApproval,
+        networkKey: approval.key, networkApproval: { issued: approval.issued, signature: approval.signature },
+        push: { relay: relay.url, handle, key: newKey(handle) },
+      }),
+    });
+    assert.equal(replay.status, 200, "the join itself is still good, as it was");
+    await as(frank).post({ text: "@alice are you there?", handles: await handles(as(frank)) });
+    assert.deepEqual(names(await heard()), ["alice-phone"], "her notes still go to her phone, and only there");
+  });
+
+  test("a member who sets another device's handle as their own doesn't take it from that device", async () => {
+    // Frank somehow learned the handle of Alice's phone. His key for it isn't kept, so a note sealed with it wouldn't open.
+    await as(frank).setPush({ relay: relay.url, handle: handleFor("alice-phone"), key: toHex(crypto.getRandomValues(new Uint8Array(32))), level: "off" });
+    await as(frank).post({ text: "@alice still there?", handles: await handles(as(frank)) });
+    assert.deepEqual(names(await heard()), ["alice-phone"], "she still hears, sealed with her own key");
+    await as(frank).removePush();
+  });
+});
+
+describe("replies to stories", () => {
+  // Earlier tests sign Bob out everywhere and have Carol leave, so Alice and Frank.
+  test("a reply to a story reaches the story's author as a reply that says so", async () => {
+    await listen(as(alice), "alice-phone");
+    const story = await as(alice).submit(await makeStory(alice.fid, { text: "Ferry home" }, as(alice).membership.networkKey));
+    const reply = await as(frank).post({ text: "Best commute in the city", embeds: [{ post: { fid: alice.fid, hash: story } }] });
+    const notes = await heard();
+    const note = notes.get("alice-phone")!.note;
+    assert.deepEqual([note.kind, note.story, note.fid, note.text, note.post, note.thread], ["reply", true, frank.fid, "Best commute in the city", reply, reply]);
+    for (const [name, other] of notes) if (name !== "alice-phone") assert.equal(other.note.kind, "post", "everyone else hears of a post");
   });
 });

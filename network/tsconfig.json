@@ -3,8 +3,12 @@
     "target": "ES2023",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2023"],
-    "types": ["node"],
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
     "strict": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
@@ -12,5 +16,16 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true
   },
-  "include": ["src/protocol", "client", "test"]
+  "include": [
+    "src/protocol",
+    "client",
+    "test"
+  ],
+  "exclude": [
+    "test/web-lib.test.ts",
+    "test/web-accounts.test.ts",
+    "test/resize-failures.test.ts",
+    "test/admin-url.test.ts",
+    "test/moved.test.ts"
+  ]
 }

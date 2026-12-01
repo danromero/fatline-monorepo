@@ -166,9 +166,13 @@ describe("drafts a client refuses", () => {
     await refuse({ text: "𝕏".repeat(257) }, /too long/i);
   });
 
-  test("more than 2 attachments", async () => {
+  test("more than 10 pictures, or more than 2 links or quoted posts", async () => {
     const url = "https://example.com/";
-    await refuse({ text: "x", embeds: [{ url }, { url }, { url }] }, /2 attachments/);
+    const pictures = (count: number) => Array.from({ length: count }, (_, index) => ({ url: `https://net.example/m/picture${index}` }));
+    await makePost(1, { text: "x", embeds: [...pictures(10), { url }, { url }] }, key, date);
+    await refuse({ text: "x", embeds: pictures(11) }, /10 pictures/);
+    await refuse({ text: "x", embeds: [{ url }, { url }, { url }] }, /2 links/);
+    await refuse({ text: "x", embeds: [{ url }, { url }, { post: { fid: 1, hash: "0x" + "ab".repeat(20) } }] }, /2 links or quoted posts/);
   });
 
   test("nothing at all", async () => {

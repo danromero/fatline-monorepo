@@ -1,17 +1,16 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { english, generateMnemonic } from "viem/accounts";
 import { unstable_dev } from "wrangler";
 import { NetworkClient } from "./client.ts";
-import { approveDevice, custodyAddress, Ed25519Key } from "./keys.ts";
 
 /**
- * Runs the real Worker under wrangler's local dev, with an in-memory D1, and stands in for Optimism
- * and Farcaster's fname server, so the tests and the demo need no real accounts.
+ * Runs the real Worker under wrangler's local dev, with an in-memory D1, and stands in for the few
+ * things on the internet it reads, so the tests and the demo need nothing outside this computer.
+ * Members open their accounts with invites, as in the apps; the first, with the admin code, runs it.
  */
 
 const folder = (path: string) => fileURLToPath(new URL(`../${path}`, import.meta.url));
@@ -19,54 +18,35 @@ const folder = (path: string) => fileURLToPath(new URL(`../${path}`, import.meta
 /** A 64 by 48 green PNG with a text chunk in it, which uploads should take out. */
 export const TEST_PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAFHRFWHRDb21tZW50AHNlY3JldCBwbGFjZWgPqY0AAABlSURBVHic7c9RCQAgFMDA18IYtrB/JEP4cQiDBbjNOvvrhgsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS147AJ5nZBbjcxYyAAAAABJRU5ErkJggg=="), (character) => character.charCodeAt(0));
 
+/** The admin code local networks start with: whoever opens an account with it first runs the network. */
+export const ADMIN_CODE = "local-admin-code-0123456789";
+
+/** Someone with an account to open. `fid` is their member number, set once they open it. */
 export interface Person {
   fid: number;
-  phrase: string;
-  username: string | null;
+  username: string;
 }
 
-/** Answers `custodyOf` and `idOf` like the ID registry, `/transfers/current` like the fname server, and follows like a hub. */
-export class FakeFarcaster {
-  readonly custody = new Map<number, string>();
-  readonly usernames = new Map<number, string>();
-  /** Who follows whom, as a hub would answer: follower → the FIDs they follow. */
-  readonly follows = new Map<number, Set<number>>();
-  /** Set to make the stand-in fname server answer 503, as if it were down. */
-  fnamesDown = false;
-  /** FIDs the stand-in ID registry won't answer for, as if Optimism were down for them. */
-  readonly custodyDown = new Set<number>();
-  /** Set to make the stand-in hub answer 503, as if it were down. */
-  hubDown = false;
-  /** How many times the network has asked the hub who someone follows, so tests can check joins never do. */
-  hubCalls = 0;
-  /** Links to people's Farcaster pictures, as a hub would answer: FID → link. */
-  readonly pictures = new Map<number, string>();
-  /** The FIDs whose picture the network has asked the hub for, in order. */
-  readonly pictureAsked: number[] = [];
+/** Someone who hasn't opened their account yet, by the username they'll ask for. */
+export function newPerson(username: string): Person {
+  return { fid: 0, username };
+}
+
+/**
+ * Stands in for what a network reads from the internet: fatline.tech's updates list. It also serves a
+ * web page, which a network must never read itself, and counts the times it's read.
+ */
+export class StandIn {
   /** How many times the network has read the test page, so tests can check it reads nothing for an app that does. */
   pageLoads = 0;
-  /** The most the hub gives in one page, whatever the network asks for, so tests can make it page. */
-  hubPageSize = 1000;
-  /** Set to make the stand-in hub answer every request with a redirect to `/elsewhere/`, as a hub that moved or was taken over might. */
-  hubRedirect = false;
-  /** The hub paths that answered with that redirect. */
-  readonly redirected: string[] = [];
-  /** Requests that reached `/elsewhere/`, with the `x-api-key` each carried. A network should send none. */
-  readonly elsewhere: { path: string; key: string | undefined }[] = [];
-  /** The `x-api-key` the hub last got, so tests can check HUB_API_KEY reaches it. */
-  lastHubKey: string | undefined;
+  /** What fatline.tech/updates.json lists, as the stand-in serves it at /test/updates.json. */
+  updates: unknown = { updates: [] };
+  /** Set to make the stand-in updates list answer 503, as if fatline.tech were down. */
+  updatesDown = false;
+  /** How many times the network has read the updates list, so tests can check it keeps a copy. */
+  updatesReads = 0;
   private server = createServer((request, response) => this.answer(request, response));
   port = 0;
-
-  add(person: Person) {
-    this.custody.set(person.fid, custodyAddress(person.phrase));
-    if (person.username) this.usernames.set(person.fid, person.username);
-    else this.usernames.delete(person.fid);
-  }
-
-  follow(follower: number, fid: number) {
-    this.follows.set(follower, new Set([...(this.follows.get(follower) ?? []), fid]));
-  }
 
   async start() {
     await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve));
@@ -79,87 +59,20 @@ export class FakeFarcaster {
   }
 
   private answer(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) {
-    const url = new URL(request.url ?? "/", "http://fake");
+    const url = new URL(request.url ?? "/", "http://stand-in");
     const send = (status: number, body: unknown) => {
       response.writeHead(status, { "content-type": "application/json" });
       response.end(JSON.stringify(body));
     };
-    if (request.method === "POST" && url.pathname === "/rpc") {
-      let text = "";
-      request.on("data", (chunk) => (text += chunk));
-      request.on("end", () => {
-        const data: string = JSON.parse(text).params[0].data;
-        const argument = BigInt("0x" + data.slice(10));
-        let result = 0n;
-        if (data.startsWith("0x65269e47") && this.custodyDown.has(Number(argument))) return send(503, { error: "unavailable" });
-        if (data.startsWith("0x65269e47")) result = BigInt(this.custody.get(Number(argument)) ?? 0);
-        if (data.startsWith("0xd94fe832")) {
-          const owner = [...this.custody].find(([, address]) => BigInt(address) === argument);
-          result = BigInt(owner?.[0] ?? 0);
-        }
-        send(200, { jsonrpc: "2.0", id: 1, result: "0x" + result.toString(16).padStart(64, "0") });
-      });
-      return;
+    // What's new in the Fatline apps, as fatline.tech/updates.json lists it.
+    if (request.method === "GET" && url.pathname === "/test/updates.json") {
+      this.updatesReads += 1;
+      if (this.updatesDown) return send(503, { message: "down" });
+      return send(200, this.updates);
     }
-    if (request.method === "GET" && url.pathname === "/fnames/transfers/current") {
-      if (this.fnamesDown) return send(503, { error: "unavailable" });
-      const fid = url.searchParams.get("fid");
-      const name = url.searchParams.get("name");
-      const found = fid
-        ? [Number(fid), this.usernames.get(Number(fid))] as const
-        : ([...this.usernames].find(([, username]) => username === name) ?? [0, undefined]);
-      if (!found[1]) return send(404, { error: "Could not resolve current name" });
-      return send(200, { transfer: { id: 1, timestamp: 1, username: found[1], owner: "0x0", from: 0, to: found[0] } });
-    }
-    if (request.method === "GET" && url.pathname.startsWith("/elsewhere/")) {
-      this.elsewhere.push({ path: url.pathname, key: request.headers["x-api-key"] as string | undefined });
-      return send(200, { messages: [], nextPageToken: "" });
-    }
-    if (request.method === "GET" && url.pathname.startsWith("/hub/")) {
-      this.lastHubKey = request.headers["x-api-key"] as string | undefined;
-      if (this.hubRedirect) {
-        this.redirected.push(url.pathname);
-        response.writeHead(302, { location: `/elsewhere/${url.pathname.slice("/hub/".length)}${url.search}` });
-        response.end();
-        return;
-      }
-    }
-    // The Snapchain HTTP API call a network makes for a member's Farcaster picture.
-    if (request.method === "GET" && url.pathname === "/hub/userDataByFid") {
-      const fid = Number(url.searchParams.get("fid"));
-      this.pictureAsked.push(fid);
-      if (this.hubDown) return send(503, { error: "unavailable" });
-      const value = this.pictures.get(fid);
-      if (!value || url.searchParams.get("user_data_type") !== "USER_DATA_TYPE_PFP") return send(404, { errCode: "not_found" });
-      return send(200, {
-        data: { type: "MESSAGE_TYPE_USER_DATA_ADD", fid, timestamp: 1, network: "FARCASTER_NETWORK_MAINNET", userDataBody: { type: "USER_DATA_TYPE_PFP", value } },
-      });
-    }
-    // The Snapchain HTTP API call a network makes for whom the admin follows, a page at a time.
-    if (request.method === "GET" && url.pathname.startsWith("/hub/")) {
-      this.hubCalls += 1;
-      if (this.hubDown) return send(503, { error: "unavailable" });
-      if (url.pathname !== "/hub/linksByFid" || url.searchParams.get("link_type") !== "follow") return send(404, { errCode: "not_found" });
-      const fid = Number(url.searchParams.get("fid"));
-      const all = [...(this.follows.get(fid) ?? [])];
-      const size = Math.min(Number(url.searchParams.get("pageSize")) || 100, this.hubPageSize);
-      const from = Number(url.searchParams.get("pageToken") ?? "0") || 0;
-      const page = all.slice(from, from + size);
-      const messages = page.map((target) => ({
-        data: { type: "MESSAGE_TYPE_LINK_ADD", fid, timestamp: 1, network: "FARCASTER_NETWORK_MAINNET", linkBody: { type: "follow", targetFid: target } },
-      }));
-      return send(200, { messages, nextPageToken: from + size < all.length ? String(from + size) : "" });
-    }
-    // A picture and a page for avatars and link previews, which local networks may fetch over plain HTTP.
-    if (request.method === "GET" && (url.pathname === "/test/avatar.png" || url.pathname === "/test/preview.png")) {
+    if (request.method === "GET" && url.pathname === "/test/preview.png") {
       response.writeHead(200, { "content-type": "image/png", "content-length": String(TEST_PNG.length) });
       response.end(TEST_PNG);
-      return;
-    }
-    // A redirect to something that isn't a URL, as a broken or hostile page might send.
-    if (request.method === "GET" && url.pathname === "/test/bad-redirect") {
-      response.writeHead(302, { location: "https://[not a host/" });
-      response.end();
       return;
     }
     if (request.method === "GET" && url.pathname === "/test/page.html") {
@@ -180,10 +93,6 @@ export class FakeFarcaster {
   }
 }
 
-export function newPerson(fid: number, username: string | null): Person {
-  return { fid, phrase: generateMnemonic(english), username };
-}
-
 /** `wanted` if nothing is listening there, otherwise any free port. */
 async function freePort(wanted = 0): Promise<number> {
   const server = createServer();
@@ -200,49 +109,59 @@ async function freePort(wanted = 0): Promise<number> {
 /** A Worker running locally. */
 export interface LocalNetwork {
   host: string;
-  /** A new device for this person, joined to nothing yet. */
-  device(person: Person): Promise<NetworkClient>;
+  /**
+   * Opens `person`'s account with `invite`, or with the admin code, on a new device, as the apps do, and
+   * sets their member number. The device is joined, not signed in.
+   */
+  open(person: Person, invite?: string): Promise<NetworkClient>;
   /** Runs the hourly job as if it were `at` (Unix seconds). */
   runHourly(at: number): Promise<void>;
   fetch(path: string, init?: RequestInit): Promise<Response>;
   stop(): Promise<void>;
 }
 
-/** A local Worker that reads made-up accounts from `farcaster`. */
+/** A local Worker, with what stands in for the internet. */
 export interface TestNetwork extends LocalNetwork {
-  farcaster: FakeFarcaster;
+  outside: StandIn;
 }
 
 /**
  * The real wrangler.jsonc with its rate limits raised, because every test request comes from one
- * address. Written to a temporary folder so the real config stays as it is.
+ * address, except those named in `limits`, a minute. With `bucket: false`, no R2 bucket, as a network
+ * deployed before its account has R2. Written to a temporary folder so the real config stays as it is.
  */
-function testConfig() {
+export function testConfig(limits: Record<string, number> = {}, options: { bucket?: boolean } = {}) {
   const text = readFileSync(folder("wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, "");
   const config = JSON.parse(text);
   config.main = folder(config.main);
-  for (const limit of config.ratelimits) limit.simple.limit = 100_000;
+  // Tests never build: the web app is served only where it's already built (npm test builds it first).
+  delete config.build;
+  if (config.assets && existsSync(folder(config.assets.directory))) config.assets.directory = folder(config.assets.directory);
+  else delete config.assets;
+  for (const limit of config.ratelimits) limit.simple.limit = limits[limit.name] ?? 100_000;
+  if (options.bucket === false) delete config.r2_buckets;
   const path = join(mkdtempSync(join(tmpdir(), "fatline-network-")), "wrangler.json");
   writeFileSync(path, JSON.stringify(config));
   return path;
 }
 
-async function launch(adminFid: number, port: number, vars: Record<string, string>, stopAlso: () => Promise<void>): Promise<LocalNetwork> {
+async function launch(port: number, vars: Record<string, string>, stopAlso: () => Promise<void>, persistTo?: string): Promise<LocalNetwork> {
   const host = `localhost:${port}`;
   const worker = await unstable_dev(folder("src/server/index.ts"), {
     config: testConfig(),
     ip: "127.0.0.1",
     port,
-    persist: false,
+    ...(persistTo ? { persistTo } : { persist: false }),
     logLevel: "error",
-    vars: { ADMIN_FID: String(adminFid), NETWORK_HOST: host, ...vars },
+    vars: { ADMIN_CODE, NETWORK_HOST: host, ...vars },
     experimental: { disableExperimentalWarning: true, testScheduled: true },
   });
   return {
     host,
-    async device(person) {
-      const identity = await approveDevice(person.phrase, person.fid, Ed25519Key.random());
-      return NetworkClient.forNetwork(identity, host);
+    async open(person, invite) {
+      const client = await NetworkClient.openAccount(host, { invite: invite ?? ADMIN_CODE, username: person.username });
+      person.fid = client.fid;
+      return client;
     },
     async runHourly(at) {
       const response = await fetch(`http://${host}/cdn-cgi/local/scheduled?cron=${encodeURIComponent("0 * * * *")}&time=${at * 1000}`);
@@ -256,25 +175,16 @@ async function launch(adminFid: number, port: number, vars: Record<string, strin
   };
 }
 
-/** A local network with made-up accounts. Nothing reaches Farcaster or Optimism. */
-export async function startNetwork(admin: Person, options: { port?: number; vars?: Record<string, string> } = {}): Promise<TestNetwork> {
-  const farcaster = new FakeFarcaster();
-  await farcaster.start();
-  farcaster.add(admin);
-  const network = await launch(admin.fid, await freePort(options.port), {
-    OPTIMISM_RPC_URL: `http://127.0.0.1:${farcaster.port}/rpc`,
-    FNAME_URL: `http://127.0.0.1:${farcaster.port}/fnames`,
-    HUB_URL: `http://127.0.0.1:${farcaster.port}/hub`,
-    TEST_FETCH_ORIGIN: farcaster.origin,
-    ...options.vars,
-  }, () => farcaster.stop());
-  return { ...network, farcaster };
-}
-
 /**
- * A local network that checks real accounts with Optimism's public RPC and Farcaster's fname server,
- * as a deployed one would. Posts stay on this computer.
+ * A local network nobody has joined yet: open an account with the admin code to run it. With
+ * `persistTo`, its database is kept in that folder, so a test can lay rows there first.
  */
-export function startRealNetwork(adminFid: number, options: { port?: number } = {}): Promise<LocalNetwork> {
-  return freePort(options.port).then((port) => launch(adminFid, port, {}, async () => {}));
+export async function startNetwork(options: { port?: number; vars?: Record<string, string>; persistTo?: string } = {}): Promise<TestNetwork> {
+  const outside = new StandIn();
+  await outside.start();
+  const network = await launch(await freePort(options.port), {
+    UPDATES_URL: `${outside.origin}/test/updates.json`,
+    ...options.vars,
+  }, () => outside.stop(), options.persistTo);
+  return { ...network, outside };
 }

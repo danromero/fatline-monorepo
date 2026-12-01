@@ -16,36 +16,43 @@ struct NetworkImage: Identifiable, Sendable {
 
     static let maxSide = 2048
     static let maxBytes = 10 * 1024 * 1024
+    /// A GIF that moves can be a member's picture up to this size, far less than in a post, since it
+    /// loads whole beside every post of theirs. The network refuses a larger one
+    /// (`MAX_AVATAR_GIF_BYTES` in `network/src/server/imagebytes.ts`).
+    static let maxAvatarGIFBytes = 1024 * 1024
     /// Sharp at the composer's size: 128 points at 2x on the Mac, 140 at 3x on iPhone, cropped square.
-    #if os(macOS)
-    private static let thumbnailSide = 256
-    #else
     private static let thumbnailSide = 640
-    #endif
     /// The formats people pick or paste. Anything else is refused rather than decoded.
     private static let readable: Set<String> = [
         UTType.jpeg.identifier, UTType.png.identifier, UTType.gif.identifier, UTType.heic.identifier,
         UTType.webP.identifier, "public.avif", UTType.tiff.identifier,
     ]
 
-    /// Nil if the data isn't a picture this can read.
-    init?(data: Data) {
+    /// Nil if the data isn't a picture this can read. A GIF over `movingLimit` keeps only its first frame.
+    init?(data: Data, movingLimit: Int = NetworkImage.maxBytes) {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let format = CGImageSourceGetType(source) as String?, Self.readable.contains(format),
-              let thumbnail = Self.shrink(source, to: Self.thumbnailSide) else { return nil }
-        self.thumbnail = thumbnail
-        if format == UTType.gif.identifier, CGImageSourceGetCount(source) > 1, data.count <= Self.maxBytes {
+              let format = CGImageSourceGetType(source) as String?, Self.readable.contains(format) else { return nil }
+        if format == UTType.gif.identifier, CGImageSourceGetCount(source) > 1, data.count <= min(movingLimit, Self.maxBytes) {
+            guard let thumbnail = Self.shrink(source, to: Self.thumbnailSide) else { return nil }
+            self.thumbnail = thumbnail
             self.data = Self.stripGIF(data)
             type = "image/gif"
             return
         }
-        guard let upright = Self.shrink(source, to: Self.maxSide) else { return nil }
+        guard let upright = Self.shrink(source, to: Self.maxSide),
+              let thumbnail = Self.downscale(upright, to: Self.thumbnailSide) ?? Self.shrink(source, to: Self.thumbnailSide) else {
+            return nil
+        }
+        self.thumbnail = thumbnail
         let keepsTransparency = upright.alphaInfo != .none && upright.alphaInfo != .noneSkipFirst && upright.alphaInfo != .noneSkipLast
             && format == UTType.png.identifier
         guard let written = Self.write(upright, as: keepsTransparency ? .png : .jpeg) else { return nil }
         self.data = written
         type = keepsTransparency ? "image/png" : "image/jpeg"
     }
+
+    /// Whether this can be a member's picture. Only a GIF that moves can be too large for one.
+    var fitsProfile: Bool { type != "image/gif" || data.count <= Self.maxAvatarGIFBytes }
 
     /// Reads the file at `url`, if it's a picture.
     init?(contentsOf url: URL) {
@@ -61,6 +68,28 @@ struct NetworkImage: Identifiable, Sendable {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: side,
         ] as CFDictionary)
+    }
+
+    /// Scales an already-decoded upright `CGImage` down to `side` on its long side without decoding `source` again.
+    private static func downscale(_ image: CGImage, to side: Int) -> CGImage? {
+        let longest = max(image.width, image.height)
+        guard longest > side else { return image }
+        let scale = Double(side) / Double(longest)
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        let hasAlpha = image.alphaInfo != .none && image.alphaInfo != .noneSkipFirst && image.alphaInfo != .noneSkipLast
+        let alpha: CGImageAlphaInfo = hasAlpha ? .premultipliedLast : .noneSkipLast
+        let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil }
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: alpha.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 
     /// Writes only the pixels: no EXIF, GPS, or other properties come along.

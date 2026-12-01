@@ -3,6 +3,7 @@ import { after, before } from "node:test";
 import { NetworkClient, NetworkError } from "../client/client.ts";
 import type { Post } from "../src/protocol/api.ts";
 import { Protobuf } from "../src/protocol/protobuf.ts";
+import type { SoftPasskey } from "../client/passkey.ts";
 import { newPerson, startNetwork } from "../client/local.ts";
 import type { Person, TestNetwork } from "../client/local.ts";
 
@@ -11,14 +12,13 @@ import type { Person, TestNetwork } from "../client/local.ts";
  * depends on what another did first. Files run side by side.
  */
 
-export const alice = newPerson(1001, "alice"); // runs the network
-export const bob = newPerson(1002, "bob");
-export const carol = newPerson(1003, "carol");
-export const dave = newPerson(1004, "dave");
-export const erin = newPerson(1005, null); // has no fname
-export const frank = newPerson(1006, "frank");
+export const alice = newPerson("alice"); // runs the network
+export const bob = newPerson("bob");
+export const carol = newPerson("carol");
+export const dave = newPerson("dave"); // isn't a member in the Cabin
+export const erin = newPerson("erin");
+export const frank = newPerson("frank");
 
-export const INVITE_PATH = "test-invite-path-0123456789";
 export const now = () => Math.floor(Date.now() / 1000);
 
 export async function rejects(promise: Promise<unknown>, status: number, message?: RegExp) {
@@ -52,8 +52,16 @@ export interface Fixture {
   network: TestNetwork;
   devices: Map<number, NetworkClient>;
   as(person: Person): NetworkClient;
-  /** A new device for `person`, which asks to join, with `invite` if given. */
+  /**
+   * Opens `person`'s account with `invite`, or with the admin code, which makes whoever comes first the
+   * admin, on a new device that becomes their latest. Answers "approved", as joining does.
+   */
   joined(person: Person, invite?: string): Promise<string>;
+  /**
+   * A new device for a member, let in with a passkey their latest device made, as a new phone is.
+   * Joined, not signed in, and not their latest.
+   */
+  device(person: Person): Promise<NetworkClient>;
 }
 
 /**
@@ -62,19 +70,29 @@ export interface Fixture {
  */
 export function useNetwork(vars: Record<string, string> = {}, setup?: (fixture: Fixture) => Promise<void>): Fixture {
   const devices = new Map<number, NetworkClient>();
+  const passkeys = new Map<number, SoftPasskey>();
   const fixture: Fixture = {
     network: undefined as unknown as TestNetwork,
     devices,
     as: (person) => devices.get(person.fid)!,
     async joined(person, invite) {
-      fixture.network.farcaster.add(person);
-      const client = await fixture.network.device(person);
+      const client = await fixture.network.open(person, invite);
       devices.set(person.fid, client);
-      return client.join({ invite });
+      return "approved";
+    },
+    async device(person) {
+      let passkey = passkeys.get(person.fid);
+      if (!passkey) {
+        const latest = devices.get(person.fid)!;
+        if (!latest.membership.token) await latest.signIn();
+        passkey = await latest.makePasskey();
+        passkeys.set(person.fid, passkey);
+      }
+      return NetworkClient.signInWithPasskey(fixture.network.host, passkey);
     },
   };
   before(async () => {
-    fixture.network = await startNetwork(alice, { vars: { INVITE_PATH, MINIMUM_MAC_VERSION: "0.3.91", ...vars } });
+    fixture.network = await startNetwork({ vars: { MINIMUM_MAC_VERSION: "0.3.91", ...vars } });
     await setup?.(fixture);
   });
   after(async () => {
@@ -84,8 +102,8 @@ export function useNetwork(vars: Record<string, string> = {}, setup?: (fixture: 
 }
 
 /**
- * A network named Cabin: alice runs it, bob, carol, and erin are members, signed in, and dave asked
- * and was refused. The state the joining tests leave, for every other file to start from.
+ * A network named Cabin: alice runs it, and bob, carol, and erin opened accounts with an invite of
+ * hers, in that order, and are signed in. dave isn't a member. Every other file starts from it.
  */
 export function useCabin(vars: Record<string, string> = {}): Fixture {
   return useNetwork(vars, async (fixture) => {
@@ -97,7 +115,5 @@ export function useCabin(vars: Record<string, string> = {}): Fixture {
       await fixture.joined(person, code.code);
       await fixture.as(person).signIn();
     }
-    await fixture.joined(dave);
-    await fixture.as(alice).refuse(dave.fid);
   });
 }
