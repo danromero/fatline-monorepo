@@ -17,6 +17,9 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
@@ -61,6 +64,15 @@ internal enum class Older { READY, LOADING, FAILED, ASK }
 // Votes and previews can outlast the action that began them. One request at a time keeps a client’s state its own.
 private val turn = Mutex()
 private suspend fun <T> io(block: () -> T): T = turn.withLock { withContext(Dispatchers.IO) { block() } }
+
+/** For reading only. Cancelling it ends its requests, so what comes next doesn’t wait behind a slow network. */
+private suspend fun <T> look(block: () -> T): T = turn.withLock {
+    coroutineScope {
+        val calls = Calls()
+        val watch = launch(Dispatchers.IO, CoroutineStart.ATOMIC) { try { awaitCancellation() } finally { calls.stop() } }
+        try { withContext(Dispatchers.IO) { calls.run(block) } } finally { watch.cancel() }
+    }
+}
 
 /** The network may or may not have a post that was sent. Sending the same signed post again is safe. */
 private class Unconfirmed : IOException()
@@ -123,7 +135,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     var waiting by mutableStateOf(false)
         private set
 
-    private fun runAction(block: suspend () -> Unit) {
+    private fun runAction(sending: Boolean = true, block: suspend () -> Unit) {
         if (busy) return
         busy = true
         notice = null
@@ -133,7 +145,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failed(e)
+                failed(e, sending)
             } finally {
                 busy = false
                 takeShare()
@@ -141,7 +153,47 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun failed(e: Exception) {
+    /** Reading what the screen shows. It stops nothing else, and going elsewhere ends it. */
+    var loading by mutableStateOf(false)
+        private set
+    private var pass: Job? = null
+    /** Reading the page below. It ends with what it belongs under. */
+    private var below: Job? = null
+
+    private fun stopReading() {
+        pass?.cancel()
+        pass = null
+        loading = false
+        below?.cancel()
+        below = null
+    }
+
+    private fun reading(block: suspend (Client) -> Unit) {
+        val api = client ?: return
+        stopReading()
+        notice = null
+        loading = true
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val mine = coroutineContext[Job]
+            try {
+                block(api)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive && client === api) failed(e, sending = false)
+            } finally {
+                if (pass === mine) {
+                    pass = null
+                    loading = false
+                }
+            }
+        }
+        pass = job
+        job.start()
+    }
+
+    /** Without [sending], nothing can have been sent twice by trying again. */
+    private fun failed(e: Exception, sending: Boolean = true) {
         if (e is SessionUnavailable || e is IOException) captureVerified = false
         if (e is SessionUnavailable) {
             val item = sharing
@@ -165,7 +217,8 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
                     else -> "Network request failed (HTTP ${e.status})."
                 }
             }
-            is IOException -> "Connection interrupted. Refresh before resending."
+            is IOException -> if (sending) "Connection interrupted. Refresh before resending."
+                else "Couldn’t reach the network. Check your connection and try again."
             is androidx.credentials.exceptions.GetCredentialException,
             is androidx.credentials.exceptions.CreateCredentialException -> "Passkey unavailable or cancelled."
             else -> "Couldn’t verify that request. Check the address and try again."
@@ -186,7 +239,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         view = shown
     }
 
-    fun start(raw: String?) = runAction {
+    fun start(raw: String?) = runAction(sending = false) {
         saved = true
         networks = io { directory.read() }
         val row = selected ?: networks.firstOrNull()
@@ -210,7 +263,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         if (!busy && draft == null && story == null) beginAdd()
     }
 
-    fun switchTo(row: Membership) = runAction {
+    fun switchTo(row: Membership) = runAction(sending = false) {
         require(row in networks)
         open(row)
     }
@@ -363,7 +416,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     private suspend fun read(api: Client, target: View, cursor: String? = null): View {
         val (query, bookmarks) = query to bookmarks
         val more = cursor != null
-        return io {
+        return look {
             when {
                 target.thread != null -> target.copy(page = api.thread(target.thread, cursor))
                 target.tab == Tab.FEED -> {
@@ -438,9 +491,10 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     var launchedAdmin by mutableStateOf(false)
         private set
 
-    fun search(value: String) = runAction {
+    fun search(value: String) {
+        if (busy) return
         query = value.trim()
-        load(View(Tab.SEARCH))
+        open(View(Tab.SEARCH))
     }
 
     fun bookmark(hash: String) = runAction {
@@ -467,7 +521,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    /** Home as it was left further down, for coming back to. At the top there is no place to lose, so it is read again. */
+    /** Home as it was left, for coming back to. */
     private var place: View? = null
 
     /** Shows where it goes at once and reads it there. Leaving before the answer arrives drops the answer. */
@@ -476,25 +530,39 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         before()
         view = target.copy(read = false)
         older = Older.READY
-        runAction {
-            val from = view
-            val updated = read(requireNotNull(client), from)
-            // The same list, though a like or a vote may have arrived in it meanwhile.
-            if (view.list === from.list) {
-                view = updated.copy(read = true)
-                settled()
-            }
-        }
+        reading { api -> show(read(api, view), view) }
     }
+
+    /** Only the list it was read for takes an answer, though a like or a vote may have arrived in it meanwhile. */
+    private fun show(updated: View, from: View) {
+        if (view.list !== from.list) return
+        view = updated.copy(read = true)
+        if (older != Older.LOADING) older = Older.READY
+        settled()
+        story = story?.let { old -> view.stories.find { it.ref == old.ref } }
+    }
+
+    /** Reads again after something was sent. That it was sent stays true when this fails, so it never suggests sending it again. */
+    private suspend fun reload(target: View, unseen: String, keep: Boolean = false) = try {
+        load(target, keep)
+    } catch (e: SessionUnavailable) { throw e } catch (_: IOException) { notice = unseen }
 
     fun select(tab: Tab) {
         if (busy) return
         val leaving = if (view.thread == null) view else under.firstOrNull()
-        if (leaving?.tab == Tab.FEED && tab != Tab.FEED) place = leaving.takeIf { it.read && it.list.canScrollBackward }
+        if (leaving?.tab == Tab.FEED && tab != Tab.FEED) place = leaving.takeIf { it.read }
         val back = place?.takeIf { tab == Tab.FEED && view.tab != Tab.FEED }
         if (tab == Tab.FEED) place = null
         under = emptyList()
-        if (back != null) { view = back; older = Older.READY } else open(View(tab))
+        if (back == null) return open(View(tab))
+        stopReading()
+        view = back
+        older = Older.READY
+        // Further down there is a place to lose. At the top, what is new replaces this once it is here.
+        if (!back.list.canScrollBackward) reading { api ->
+            val updated = read(api, back)
+            show(if (view.list.canScrollBackward) updated.copy(page = updated.page.plus(view.page)) else updated.copy(list = LazyListState()), back)
+        }
     }
 
     fun thread(ref: Ref) {
@@ -504,10 +572,11 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
 
     /** Back to the conversation or list this was opened from, as it was, with what was seen since. With [all], to the list. */
     fun closeThread(all: Boolean = false) {
-        if (busy && view.read) return
+        if (busy) return
         val seen = view.page.items.map { it.post }
         val from = if (all) under.firstOrNull() else under.lastOrNull()
         if (from == null) select(view.tab) else {
+            stopReading()
             under = if (all) emptyList() else under.dropLast(1)
             view = seen.fold(from) { to, post -> to.copy(page = to.page.with(post)) }
         }
@@ -521,9 +590,10 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         val api = client ?: return
         val from = view
         val cursor = from.page.next ?: return
-        if (busy || older == Older.LOADING) return
+        if (busy || loading || older == Older.LOADING) return
         older = Older.LOADING
-        viewModelScope.launch {
+        below = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val mine = coroutineContext[Job]
             var then = Older.READY
             try {
                 val next = read(api, from, cursor)
@@ -540,12 +610,16 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
                 if (client === api && view.list === from.list) {
                     if (e is SessionUnavailable) failed(e) else then = Older.FAILED
                 }
-            } finally { older = then }
-        }
+            } finally { if (below === mine || below == null) older = then }
+        }.also { it.start() }
     }
-    fun refresh() = runAction {
-        verifyHome(requireNotNull(client))
-        load(view.copy(list = LazyListState(), read = true))
+    fun refresh() {
+        if (busy) return
+        reading { api ->
+            val from = view
+            verifyHome(api)
+            show(read(api, from.copy(list = LazyListState())), from)
+        }
     }
 
     var audience by mutableStateOf<List<String>?>(null)
@@ -572,7 +646,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         io { requireNotNull(client).delete(post) }
         story = null
         place = null
-        load(View(view.tab))
+        reload(View(view.tab), "Deleted. Couldn’t refresh, so it may still show.")
     }
 
     /** The feed’s posts, which say whom you talk with. */
@@ -751,7 +825,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         val item = sharing ?: return
         if (busy || row !in networks) return
         sharing = null
-        if (row == selected && home != null) begin(item) else runAction {
+        if (row == selected && home != null) begin(item) else runAction(sending = false) {
             try {
                 open(row)
                 begin(item)
@@ -802,24 +876,25 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         under = emptyList()
         place = null
         val target = if (value.story || value.reply == null || value.reply.story) View() else view
-        load(target, keep = target === view && target.tab == Tab.FEED && target.thread == null)
+        reload(target, "Posted. Couldn’t refresh, so it may not show yet.", keep = target === view && target.tab == Tab.FEED && target.thread == null)
     }
-    /** What others said since, while the Lobby is open. A read that fails is tried again soon, so it says nothing. */
-    suspend fun listen() {
-        val api = client ?: return
+    /** What others said since, while the Lobby is open. False when it couldn’t be read, which is tried again and says nothing. */
+    suspend fun listen(): Boolean {
+        val api = client ?: return true
         val from = view
-        if (busy || from.tab != Tab.LOBBY || !from.read) return
-        val lines = try { io { api.lobby() } } catch (e: CancellationException) { throw e } catch (e: SessionUnavailable) {
+        if (busy || loading || from.tab != Tab.LOBBY || !from.read) return true
+        val lines = try { look { api.lobby() } } catch (e: CancellationException) { throw e } catch (e: SessionUnavailable) {
             if (client === api) failed(e)
-            return
-        } catch (_: Exception) { return }
+            return true
+        } catch (_: Exception) { return false }
         if (client === api && view.list === from.list && lines != view.lines) view = view.copy(lines = lines)
+        return true
     }
 
     fun chat(text: String, reply: Long?, sent: () -> Unit) = runAction {
         io { requireNotNull(client).chat(text.trim(), reply) }
         sent()
-        load(view)
+        reload(view, "Sent. Couldn’t refresh, so it may not show yet.")
     }
     fun mute(api: Client, member: Member) = runAction {
         require(api === client && home?.members?.get(member.fid) == member)
@@ -869,6 +944,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun clearPrivateView() {
+        stopReading()
         screenId++
         captureVerified = false
         bookmarks = emptyList()

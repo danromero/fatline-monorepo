@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Looper
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -352,7 +353,7 @@ class PostingUiTest {
         model.share(item)
         model.shareTo(there)
         val end = System.nanoTime() + 5_000_000_000
-        while (model.busy && System.nanoTime() < end) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
+        while ((model.busy || model.loading) && System.nanoTime() < end) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
         // No key is stored for it, so it can’t open. The share goes to neither network.
         assertSame(item, model.sharing)
         assertTrue(model.draft == null && model.client == null && model.notice != null)
@@ -407,14 +408,55 @@ class PostingUiTest {
             model.closeThread()
             assertEquals(feed.page.items, model.view.page.items)
         }
-        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy }
+        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy && !model.loading }
         // What was left behind doesn’t come back over the list.
         assertNull(model.view.thread)
         app.runOnIdle { model.select(Tab.ACTIVITY) }
-        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy }
+        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy && !model.loading }
         app.onNodeWithText("Couldn’t load this").assertExists()
         app.onNodeWithText("Try again").assertIsEnabled()
         app.onNodeWithText("All caught up").assertDoesNotExist()
+    }
+
+    @Test fun aSlowScreenHoldsNothingUpAndHomeKeepsItsPosts() {
+        val feed = View(page = Page(listOf(Entry(other)), null, 0))
+        val model = model(feed)
+        show { Feed(model, home, now()) }
+        app.runOnIdle {
+            model.select(Tab.ACTIVITY)
+            assertTrue(model.loading && !model.busy)
+            // Before that has answered, another tab, a like and Home all still work.
+            model.select(Tab.LOBBY)
+            assertEquals(Tab.LOBBY, model.view.tab)
+            model.select(Tab.FEED)
+            assertEquals(feed.page.items, model.view.page.items)
+            model.like(other)
+            assertTrue(model.view.page.items.single().post.liked)
+        }
+        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.loading && model.notice != null }
+        // Nothing answers here, and what was read before is still better than nothing.
+        assertEquals(Tab.FEED, model.view.tab)
+        assertTrue(model.view.read)
+        assertEquals(other.ref, model.view.page.items.single().post.ref)
+    }
+
+    @Test fun onlyWhatWasSentWarnsAboutSendingItAgain() {
+        val model = model(View(page = Page(listOf(Entry(other)), null, 0)))
+        fun settle() = app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy && !model.loading }
+        show { }
+        app.runOnIdle { model.refresh() }
+        settle()
+        assertEquals("Couldn’t reach the network. Check your connection and try again.", model.notice)
+        app.runOnIdle { model.chat("Hello", null) { error("It was never sent") } }
+        settle()
+        assertEquals("Connection interrupted. Refresh before resending.", model.notice)
+    }
+
+    @Test fun aNetworkOnItsWayIsNamed() {
+        show { Column { Opening(Membership("", "pine.example", 1, "Pine")) } }
+        app.onNodeWithText("Pine").assertExists()
+        app.onNodeWithText("pine.example").assertExists()
+        app.onNodeWithContentDescription("Opening Pine").assertExists()
     }
 
     @Test fun leavingADraftAsksOnlyWhenThereIsSomethingToLose() {
@@ -433,7 +475,7 @@ class PostingUiTest {
 
     @Test fun backGoesOneConversationAtATime() {
         val model = model(View(page = Page(listOf(Entry(root)), null, 0)))
-        fun settle() = app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy }
+        fun settle() = app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy && !model.loading }
         show { Feed(model, home, now()) }
         app.runOnIdle { model.thread(root.ref) }; settle()
         app.runOnIdle { model.thread(reply.ref) }; settle()
@@ -485,7 +527,7 @@ class PostingUiTest {
         model.draft = draft
         model.show(client("oak.example"), home, View())
         model.publish()
-        app.waitUntil(5000) { !model.busy }
+        app.waitUntil(5000) { !model.busy && !model.loading }
         // Refused before anything was signed, so there is nothing that could have been sent.
         assertSame(draft, model.draft)
         assertNull(draft.unsent)
@@ -525,7 +567,7 @@ class PostingUiTest {
             val activity = Robolectric.buildActivity(MainActivity::class.java, intent).setup().get()
             val model = ViewModelProvider(activity)[FatlineModel::class.java]
             val end = System.nanoTime() + 5_000_000_000
-            while (model.busy && System.nanoTime() < end) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
+            while ((model.busy || model.loading) && System.nanoTime() < end) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
             return activity to model
         }
         val (activity, model) = launched(intent)

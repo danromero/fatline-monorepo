@@ -187,19 +187,24 @@ internal class Session(private val account: Account) {
         token = result.getString("token").also { require(it.matches(Regex("[!-~]{1,2048}"))) }
     }
 
+    /** Requests made together share one session. */
+    private fun bearer(): String = synchronized(this) {
+        if (token == null || expires <= now() + 30) start()
+        requireNotNull(token)
+    }
+
     fun request(
         path: String, method: String = "GET", body: ByteArray? = null, type: String = "application/json",
     ): JSONObject {
-        if (token == null || expires <= now() + 30) start()
+        val bearer = bearer()
         return try {
-            http.request(path, method, body, type, token)
+            http.request(path, method, body, type, bearer)
         } catch (e: Refused) {
             if (e.status != 401) throw e
-            token = null
+            synchronized(this) { if (token == bearer) token = null }
             if (method != "GET" || e.code == "moved") throw SessionUnavailable()
-            start()
             try {
-                http.request(path, method, body, type, token)
+                http.request(path, method, body, type, bearer())
             } catch (retry: Refused) {
                 if (retry.status == 401) throw SessionUnavailable()
                 throw retry

@@ -29,6 +29,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -153,7 +154,7 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
         }
     }
     val back: () -> Unit = {
-        if (!model.busy || !view.read) when {
+        if (!model.busy) when {
             model.viewing != null -> model.viewing = null
             model.draft != null -> model.leaveDraft()
             model.story != null -> model.show(null)
@@ -173,7 +174,7 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
     Surface(if (model.viewing == null) Modifier.fillMaxSize() else Modifier.fillMaxSize().clearAndSetSemantics {}) {
         Column(Modifier.safeDrawingPadding().imePadding().wrapContentWidth().widthIn(max = 680.dp).fillMaxSize()) {
             Box(Modifier.fillMaxWidth().height(3.dp)) {
-                if (model.busy) LinearProgressIndicator(Modifier.fillMaxSize(), gapSize = 0.dp)
+                if (model.busy || model.loading) LinearProgressIndicator(Modifier.fillMaxSize(), gapSize = 0.dp)
             }
             model.notice?.let { message ->
                 Row(
@@ -186,6 +187,7 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
                 }
             }
             when {
+                home == null && model.saved && model.busy -> Opening(model.selected)
                 home == null -> Welcome(model, activity)
                 model.draft != null -> Composer(model, home, requireNotNull(model.draft))
                 else -> {
@@ -241,12 +243,12 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
                             }
                         }
                         // Pulling a list down reads it again. This is for everyone who can’t, or whose screen has no top to pull.
-                        IconButton(onClick = model::refresh, enabled = !model.busy) { Icon(Icons.Default.Refresh, "Refresh") }
+                        IconButton(onClick = model::refresh, enabled = !model.busy && !model.loading) { Icon(Icons.Default.Refresh, "Refresh") }
                     }
                     HorizontalDivider()
                     var pulled by remember { mutableStateOf(false) }
-                    LaunchedEffect(model.busy) { if (!model.busy) pulled = false }
-                    PullToRefreshBox(pulled && model.busy, { if (!model.busy) { pulled = true; model.refresh() } },
+                    LaunchedEffect(model.loading) { if (!model.loading) pulled = false }
+                    PullToRefreshBox(pulled && model.loading, { if (!model.busy && !model.loading) { pulled = true; model.refresh() } },
                         Modifier.weight(1f).fillMaxWidth()) {
                         key(view.tab, view.thread) {
                             when (view.tab) {
@@ -298,6 +300,23 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
     }
     val client = model.client
     model.viewing?.let { if (client != null) Viewer(client, it) { model.viewing = null } }
+}
+
+/** A saved network on its way, laid out as it will be. Before its name is known there is only the background. */
+@Composable
+internal fun Opening(row: Membership?) {
+    if (row == null) return
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 56.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column {
+            Text(row.name, fontWeight = FontWeight.SemiBold, fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(if (row.name == row.host) "Opening…" else row.host, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+    HorizontalDivider()
+    Box(Modifier.fillMaxWidth().padding(40.dp), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(Modifier.size(28.dp).semantics { contentDescription = "Opening ${row.name}" }, strokeWidth = 2.5.dp)
+    }
 }
 
 /** Answers the opened post from anywhere in its conversation. */
@@ -355,7 +374,7 @@ private fun Welcome(model: FatlineModel, activity: MainActivity) {
         Image(painterResource(R.drawable.mark), null, Modifier.size(64.dp))
         Text("Fatline", fontSize = 38.sp, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp)
         if (model.saved) {
-            Quiet(if (model.busy) "Opening your network…" else "Couldn’t open the saved account.")
+            Quiet("Couldn’t open ${model.selected?.host ?: "the saved account"}.")
             if (enabled) {
                 Button(onClick = { model.start(null) }) { Text("Try again") }
                 model.selected?.let {

@@ -222,10 +222,23 @@ data class Quote(val hash: String, val post: Post?)
 /** As in NetworkSignatures.swift, names and counts remain server assertions. Never trust unsigned text. */
 internal class Verifier(private val network: Network, private val lookup: (String) -> JSONObject) {
     private val approved = mutableMapOf<String, Long>()
+    private val met = mutableMapOf<String, Result<JSONObject>>()
+
+    /** Asks for every key [rows] were signed with at once, as the iPhone does. Each is still checked before its post shows. */
+    fun meet(rows: List<JSONObject>) {
+        fun signer(row: JSONObject) = runCatching {
+            row.getString("message").takeIf { it.length <= 21848 }
+                ?.let { Fields(Base64.getDecoder().decode(it), 1..7).bytes(6)?.hex() }
+        }.getOrNull()
+        met.clear()
+        val keys = (rows + rows.flatMap { it.rows("embeds") }.mapNotNull { it.optJSONObject("post") })
+            .mapNotNull(::signer).distinct().filter { it !in approved }
+        if (keys.size > 1) together(keys.map { key -> { key to runCatching { lookup(key) } } }).toMap(met)
+    }
 
     private fun verifyKey(key: String, fid: Long) {
         if (key !in approved) {
-            val result = lookup(key)
+            val result = met.remove(key)?.getOrThrow() ?: lookup(key)
             require(result.getString("key") == key && result.getLong("fid") == fid)
             val text = approval(network.host, fid, key, result.getLong("issued"))
             checkEd(result.getString("deviceKey").unhex(32), text.encodeToByteArray(), result.getString("signature").unhex(64))

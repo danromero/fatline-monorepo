@@ -65,10 +65,10 @@ class Client(private val account: Account) {
     fun join() = session.join()
 
     fun home(): Home {
-        val info = session.request("/network")
+        val (info, listed) = together(listOf({ session.request("/network") }, { session.request("/members") }))
         val you = info.getJSONObject("you")
         require(you.getLong("fid") == fid)
-        val members = (session.request("/members").rows("members") + you).associate {
+        val members = (listed.rows("members") + you).associate {
             val id = it.getLong("fid")
             val avatar = it.string("avatar")?.let { url -> runCatching { network.media(url) }.getOrNull() }
             id to Member(id, it.getString("username"), avatar, it.string("displayName").orEmpty(), it.string("bio").orEmpty(), it.optBoolean("muted"))
@@ -98,7 +98,13 @@ class Client(private val account: Account) {
 
     fun timeline(includeStories: Boolean, next: String? = null): Timeline {
         hidden = 0
-        val feed = session.request("/feed?threads=2" + cursor(next))
+        val answers = together(listOfNotNull(
+            { session.request("/feed?threads=2" + cursor(next)) },
+            if (includeStories) ({ session.request("/stories") }) else null,
+        ))
+        val feed = answers.first()
+        val shared = answers.getOrNull(1)?.rows("people").orEmpty().flatMap { it.rows("stories") }
+        verifier.meet(feed.rows("items").flatMap { listOf(it.getJSONObject("post")) + it.rows("run") + it.rows("replies") } + shared)
         val stacks = feed.rows("items").map { item ->
             val row = item.getJSONObject("post")
             fun posts(key: String) = item.rows(key).mapNotNull(::checked).filter { !it.story }
@@ -114,8 +120,7 @@ class Client(private val account: Account) {
         val items = stacks.flatMap { stack ->
             listOfNotNull(stack.post).map { Entry(it) } + (stack.run + stack.replies).map { Entry(it, nested = true) }
         }
-        val stories = if (!includeStories) emptyList() else session.request("/stories").rows("people")
-            .flatMap { it.rows("stories") }.mapNotNull(::checked).filter { it.story }
+        val stories = shared.mapNotNull(::checked).filter { it.story }
         return Timeline(Page(items.distinctBy { it.post.ref }, feed.string("next"), hidden, stacks = stacks), stories)
     }
 
@@ -142,6 +147,7 @@ class Client(private val account: Account) {
 
     private fun conversation(result: JSONObject, hash: String): Page {
         hidden = 0
+        verifier.meet(listOf(result.getJSONObject("post")) + result.rows("replies"))
         val post = checked(result.getJSONObject("post"))?.also { require(it.ref.hash == hash) }
         val entries = listOfNotNull(post).map { Entry(it) } + result.rows("replies").mapNotNull(::checked).map { Entry(it, nested = true) }
         return Page(entries, result.string("next")?.let { "$hash $it" }, hidden)
@@ -170,6 +176,7 @@ class Client(private val account: Account) {
             json("q" to query, "cursor" to next)
         }
         val result = session.request("/search", "POST", args.toString().encodeToByteArray())
+        verifier.meet(result.rows("posts"))
         val posts = result.rows("posts").mapNotNull(::checked)
             .filter { saved == null || it.ref.hash in saved }.map { Entry(it) }
         return Page(posts, result.string("next"), hidden)

@@ -16,14 +16,24 @@ android {
         applicationId = "tech.fatline.android"
         minSdk = 28
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.1.10"
+        versionCode = 12
+        versionName = "0.1.11"
         buildConfigField("String", "PASSKEY_HOST", "\"$passkeyHost\"")
         resValue("string", "asset_statements", association)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
         debug { applicationIdSuffix = ".debug" }
+        // For phones: what debug is, signed the same, but small and not debuggable, so Android compiles it ahead of time.
+        create("optimized") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "optimized.pro")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -328,7 +328,7 @@ internal fun Feed(model: FatlineModel, home: Home, clock: Long) {
     LaunchedEffect(view.list, lines, before, automatic) {
         if (automatic) snapshotFlow {
             val last = view.list.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-            last != null && lines.size - (last - before) < LINES_AHEAD && !model.busy && model.older == Older.READY
+            last != null && lines.size - (last - before) < LINES_AHEAD && !model.busy && !model.loading && model.older == Older.READY
         }.collect { if (it) model.older() }
     }
     val pictures = LocalPictures.current
@@ -382,13 +382,13 @@ internal fun Feed(model: FatlineModel, home: Home, clock: Long) {
         }
         if (!view.read) item("reading", "empty") {
             Box(Modifier.fillMaxWidth().padding(40.dp), contentAlignment = Alignment.Center) {
-                if (model.busy) CircularProgressIndicator(Modifier.size(28.dp).semantics { contentDescription = "Loading" }, strokeWidth = 2.5.dp)
+                if (model.loading) CircularProgressIndicator(Modifier.size(28.dp).semantics { contentDescription = "Loading" }, strokeWidth = 2.5.dp)
                 else Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("Couldn’t load this", fontSize = 20.sp)
                     OutlinedButton(model::refresh, Modifier.padding(top = 12.dp)) { Text("Try again") }
                 }
             }
-        } else if (items.isEmpty() && view.page.events.isEmpty() && !model.busy) item("empty", "empty") {
+        } else if (items.isEmpty() && view.page.events.isEmpty() && !model.busy && !model.loading) item("empty", "empty") {
             Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(when (view.tab) {
                     Tab.ACTIVITY -> "All caught up"

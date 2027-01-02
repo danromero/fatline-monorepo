@@ -57,6 +57,7 @@ private fun runs(lines: List<Line>): List<List<Line>> = lines.fold(mutableListOf
 
 /** How often an open Lobby is read, as on the iPhone without its live room. */
 private const val LISTEN = 5_000L
+private const val LISTEN_LEAST = 60_000L
 
 @Composable
 internal fun Lobby(model: FatlineModel, clock: Long) {
@@ -64,11 +65,16 @@ internal fun Lobby(model: FatlineModel, clock: Long) {
     val client = requireNotNull(model.client)
     val owner = LocalLifecycleOwner.current
     val focus = remember { FocusRequester() }
+    var left by remember { mutableStateOf(false) }
     LaunchedEffect(owner, model) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // Back from another app, it is read at once. Out of reach, it is asked for less and less.
+            var wait = LISTEN
+            if (left) model.listen()
+            left = true
             while (true) {
-                delay(LISTEN)
-                model.listen()
+                delay(wait)
+                wait = if (model.listen()) LISTEN else minOf(wait * 2, LISTEN_LEAST)
             }
         }
     }
@@ -85,7 +91,7 @@ internal fun Lobby(model: FatlineModel, clock: Long) {
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!model.view.read) item {
                 Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    if (model.busy) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    if (model.loading) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
                     else OutlinedButton(model::refresh) { Text("Try again") }
                 }
             } else if (runs.isEmpty()) item {

@@ -14,7 +14,7 @@ WRANGLER_SEND_METRICS=false npm test -- test/webauthn.test.ts test/passkeys.test
 cd ../android
 gradle :core:test --rerun-tasks
 gradle :app:testDebugUnitTest
-gradle :app:assembleDebug :app:lintDebug
+gradle :app:assembleDebug :app:assembleOptimized :app:lintDebug
 ```
 
 `:app:testDebugUnitTest` also needs JDK 21, which Robolectric requires for Android 16. Gradle finds an installed one. It runs the Compose screens and share handling on the JVM with synthetic members, and needs no device or network once its dependencies are downloaded. Set the test JVM’s `shots` system property to a folder to save the rendered screens there.
@@ -38,6 +38,8 @@ gradle :app:connectedDebugAndroidTest
 The Android 0.1.3 debug build passed an in-place upgrade and four instrumentation checks on an API 36 ARM64 emulator. A separate disposable fixture provided a software passkey and loopback Worker for authenticated UI checks. That local harness is outside this patch. The checked-in JVM tests exercise the Worker and web callback directly. The instrumentation tests cover launcher and intent handling, separate storage for each network, and a share that starts the app.
 
 On a physical Galaxy, browser passkey sign-in, posting a photo, publishing and viewing a photo story, and admin screenshots worked. Browser admin sign-in remains unresolved on that phone. Native Credential Manager enrollment, non-admin capture policy on hardware, TalkBack and release signing still need device validation.
+
+The instrumentation tests run on the debug build. The optimized build leaves out unused code, so check it by hand or with a tool that works from outside the app: open it over the previous version, sign in to another network, post with a photo, vote, and switch networks. Also check it offline and on a network that accepts a request and never answers. Every tab, Back and a switch should work at once.
 
 ## Manual acceptance on a test network
 

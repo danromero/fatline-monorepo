@@ -6,7 +6,7 @@ The reference protocol is [Fatline networks](../docs/NETWORK.md) at [a68e9c3](ht
 
 ## Try the app
 
-1. Install a debug build using the steps below. Open **Fatline** from the launcher.
+1. Install the optimized build using the steps below. Open **Fatline** from the launcher.
 2. Enter your network’s HTTPS address, paste an invite link or enter `CODE@host`. Confirm the exact host before **Continue to sign in** or **Check network**. Checking an invite sends its code to that host. Reject unexpected links. If you already have an account there, choose **Already joined? Sign in instead** to skip sending an old code.
 3. **Already a member?** Choose **Sign in with browser**, then **Sign In with Passkey** on your network’s page. Approve the passkey and return to Fatline when the browser asks. A screen lock and a credential provider with your network passkey are needed. If Android offers multiple handlers for the callback, choose the copy of Fatline you installed.
 4. **Joining for the first time?** On a network that supports Android web enrollment, choose **Join in browser**, pick a username and save your passkey. Choose **Back to Fatline**, then follow step 3. If the browser stays open or the app restarted, return to Fatline and enter just the network address. The stock invite page at this revision asks Android users to use a computer. In that case, open the original invite there and use a passkey provider available on your phone. A build associated with this host can also create the account in the app with **Create account with passkey**.
@@ -40,9 +40,11 @@ Use JDK 17 for the app build and JDK 21 for the Robolectric unit tests, Android 
 
 ```sh
 cd android
-gradle :app:assembleDebug
-shasum -a 256 app/build/outputs/apk/debug/app-debug.apk
+gradle :app:assembleOptimized
+shasum -a 256 app/build/outputs/apk/optimized/app-optimized.apk
 ```
+
+`optimized` is for phones. It is the same app as `debug`, with the same ID and your local debug key, so either one updates the other. Unused library code is left out, which makes it about a tenth of the size and quicker to open, and a debugger or `adb run-as` can’t look inside it. Use `assembleDebug` for development.
 
 On a Galaxy, download the verified APK to **Downloads**, open **My Files → Downloads**, tap the file and select **Install**. If prompted, search Settings for **Install unknown apps** and allow only My Files for this one installation. Turn that permission off again afterward. If device policy or Auto Blocker prevents the install, stop and check the [Samsung instructions](https://www.samsung.com/us/support/troubleshoot/TSG10005233/) or use a separate test device. Keep Play Protect enabled.
 
@@ -50,11 +52,11 @@ Alternatively, with a temporary USB debugging connection to a device you own, au
 
 ```sh
 adb devices
-adb -s SERIAL install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s SERIAL install -r app/build/outputs/apk/optimized/app-optimized.apk
 adb -s SERIAL shell am start -n tech.fatline.android.debug/tech.fatline.android.MainActivity
 ```
 
-Turn off USB debugging afterward. A different debug certificate cannot update an existing install. Before removing an old copy, verify your passkey and sign out. Uninstalling loses local keys. Never distribute a debug build as a release.
+Turn off USB debugging afterward. A different debug certificate cannot update an existing install. Before removing an old copy, verify your passkey and sign out. Uninstalling loses local keys. Neither build is a release: both are signed with a debug key.
 
 ## Optional native passkeys
 
