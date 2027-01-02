@@ -82,6 +82,7 @@ class PreviewsTest {
             assertNull(reader.read("$base/loop"))
             assertNull(reader.read("$base/missing"))
             assertNull(reader.picture("$base/huge"))
+            assertNull(reader.read("$base/page") { false })
             asked.clear()
             assertNull(PageReader().read("$base/page"))
             assertTrue(asked.isEmpty(), "the app’s own reader never asks a private address")

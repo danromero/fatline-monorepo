@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,11 +17,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -39,13 +45,19 @@ internal val daylight = lightColorScheme(
     background = paper, surface = paper, surfaceContainer = paper, onBackground = ink, onSurface = ink,
     onSurfaceVariant = Color(0xFF54635A), surfaceVariant = Color(0xFFECEFE8),
     secondaryContainer = Color(0xFFD5EAD6), onSecondaryContainer = ink, outlineVariant = Color(0xFFDFE4DC),
+    // Dialogs, menus and fields would otherwise be Material’s own lavender.
+    surfaceContainerLowest = paper, surfaceContainerLow = paper, surfaceContainerHigh = paper, surfaceContainerHighest = Color(0xFFECEFE8),
+    primaryContainer = Color(0xFFD5EAD6), onPrimaryContainer = ink, outline = Color(0xFF8A978F), surfaceTint = ink,
 )
 private val night = darkColorScheme(
     primary = Color(0xFFC0D8C7), onPrimary = ink, secondary = Color(0xFF8FD3A8),
-    background = Color(0xFF121B16), surface = Color(0xFF121B16), surfaceContainer = Color(0xFF121B16),
+    background = Color(0xFF121B16), surface = Color(0xFF121B16), surfaceContainer = Color(0xFF1C2821),
     onBackground = paper, onSurface = paper, onSurfaceVariant = Color(0xFFAAB8AF),
     surfaceVariant = Color(0xFF25342B), secondaryContainer = Color(0xFF244531), onSecondaryContainer = paper,
     outlineVariant = Color(0xFF3A493F),
+    surfaceContainerLowest = Color(0xFF121B16), surfaceContainerLow = Color(0xFF172019), surfaceContainerHigh = Color(0xFF1F2C24),
+    surfaceContainerHighest = Color(0xFF25342B), primaryContainer = Color(0xFF244531), onPrimaryContainer = paper,
+    outline = Color(0xFF76877C), surfaceTint = paper,
 )
 
 class MainActivity : ComponentActivity() {
@@ -71,8 +83,14 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    override fun onRestart() {
-        super.onRestart()
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND) model.pictures?.clear()
+    }
+
+    // Not onRestart: a turned phone gets a new activity, which only starts.
+    override fun onStart() {
+        super.onStart()
         model.revalidate()
     }
 
@@ -85,6 +103,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // The app draws its own paper behind the buttons. Without this the system lays a white strip over it.
+        if (android.os.Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (savedInstanceState == null || (model.client == null && !model.busy && model.destination == null)) {
             model.start(takeLink(intent))
@@ -97,7 +117,17 @@ class MainActivity : ComponentActivity() {
                     if (canCapture) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     else window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
-                key(model.screenId) { Fatline(model, this) }
+                // A story and an opened photo are black in light mode too, where dark clock and battery icons would vanish.
+                val light = !isSystemInDarkTheme() && model.viewing == null && (model.story == null || model.draft != null)
+                SideEffect {
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = light
+                        isAppearanceLightNavigationBars = light
+                    }
+                }
+                CompositionLocalProvider(LocalPictures provides model.pictures) {
+                    key(model.screenId) { Fatline(model, this) }
+                }
             }
         }
     }
@@ -108,23 +138,26 @@ internal fun Quiet(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
 }
 
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun Fatline(model: FatlineModel, activity: MainActivity) {
+    val scope = rememberCoroutineScope()
     val home = model.home
     val view = model.view
-    val overlay = model.draft != null || model.story != null
+    val overlay = model.draft != null || model.story != null || model.viewing != null
     var clock by remember { mutableLongStateOf(now()) }
     LaunchedEffect(Unit) {
         while (true) {
-            kotlinx.coroutines.delay(1000)
+            kotlinx.coroutines.delay(5000)
             clock = now()
         }
     }
     val back: () -> Unit = {
-        if (!model.busy) when {
-            model.draft != null -> model.draft = null
+        if (!model.busy || !view.read) when {
+            model.viewing != null -> model.viewing = null
+            model.draft != null -> model.leaveDraft()
             model.story != null -> model.show(null)
-            view.thread != null -> model.select(view.tab)
+            view.thread != null -> model.closeThread()
             model.destination != null -> model.reset()
             home == null && !model.saved && model.networks.isNotEmpty() -> model.switchTo(model.networks.first())
             view.tab != Tab.FEED -> model.select(Tab.FEED)
@@ -136,9 +169,12 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
         Story(model, home, requireNotNull(model.story), clock)
         return
     }
-    Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.safeDrawingPadding().imePadding().fillMaxSize().widthIn(max = 680.dp)) {
-            if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else Spacer(Modifier.height(4.dp))
+    // The list stays where it is under a photo, but only the photo is read out.
+    Surface(if (model.viewing == null) Modifier.fillMaxSize() else Modifier.fillMaxSize().clearAndSetSemantics {}) {
+        Column(Modifier.safeDrawingPadding().imePadding().wrapContentWidth().widthIn(max = 680.dp).fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().height(3.dp)) {
+                if (model.busy) LinearProgressIndicator(Modifier.fillMaxSize(), gapSize = 0.dp)
+            }
             model.notice?.let { message ->
                 Row(
                     Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
@@ -204,15 +240,14 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
                                 Icon(Icons.Default.Search, "Search")
                             }
                         }
+                        // Pulling a list down reads it again. This is for everyone who can’t, or whose screen has no top to pull.
                         IconButton(onClick = model::refresh, enabled = !model.busy) { Icon(Icons.Default.Refresh, "Refresh") }
-                        if (view.tab == Tab.FEED && view.thread == null) {
-                            FilledIconButton(onClick = { model.draft = Draft() }, enabled = !model.busy) {
-                                Icon(Icons.Default.Edit, "New post")
-                            }
-                        }
                     }
                     HorizontalDivider()
-                    Box(Modifier.weight(1f)) {
+                    var pulled by remember { mutableStateOf(false) }
+                    LaunchedEffect(model.busy) { if (!model.busy) pulled = false }
+                    PullToRefreshBox(pulled && model.busy, { if (!model.busy) { pulled = true; model.refresh() } },
+                        Modifier.weight(1f).fillMaxWidth()) {
                         key(view.tab, view.thread) {
                             when (view.tab) {
                                 Tab.MEMBERS -> MemberList(model, home)
@@ -222,29 +257,59 @@ private fun Fatline(model: FatlineModel, activity: MainActivity) {
                                 else -> Feed(model, home, clock)
                             }
                         }
+                        if (view.tab == Tab.FEED && view.thread == null) FloatingActionButton(
+                            { model.draft = Draft() }, Modifier.align(Alignment.BottomEnd).padding(16.dp), shape = CircleShape,
+                            containerColor = MaterialTheme.colorScheme.primary,
+                        ) { Icon(Icons.Default.Edit, "New post") }
                     }
-                    HorizontalDivider()
-                    NavigationBar(windowInsets = WindowInsets(0, 0, 0, 0), tonalElevation = 0.dp) {
-                        listOfNotNull(Tab.FEED, Tab.ACTIVITY, Tab.LOBBY.takeIf { home.lobby }).forEach { tab ->
-                            val icon = when (tab) {
-                                Tab.FEED -> Icons.Default.Home
-                                Tab.ACTIVITY -> Icons.Default.Notifications
-                                Tab.LOBBY -> Icons.Default.Face
-                                else -> error("Not a home tab")
+                    view.page.items.firstOrNull { it.post.ref == view.thread }?.post?.let { opened ->
+                        HorizontalDivider()
+                        ReplyBar(requireNotNull(model.client), home) { model.draft = Draft(reply = opened) }
+                    }
+                    // While typing, the room goes to what is being read.
+                    if (!WindowInsets.isImeVisible) {
+                        HorizontalDivider()
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface, windowInsets = WindowInsets(0, 0, 0, 0), tonalElevation = 0.dp) {
+                            listOfNotNull(Tab.FEED, Tab.ACTIVITY, Tab.LOBBY.takeIf { home.lobby }).forEach { tab ->
+                                val icon = when (tab) {
+                                    Tab.FEED -> Icons.Default.Home
+                                    Tab.ACTIVITY -> Icons.Default.Notifications
+                                    Tab.LOBBY -> Icons.Default.Face
+                                    else -> error("Not a home tab")
+                                }
+                                NavigationBarItem(
+                                    selected = view.tab == tab,
+                                    onClick = {
+                                        // Tapping where you already are goes back, then up, then reads again.
+                                        if (view.tab != tab) model.select(tab)
+                                        else if (view.thread != null) model.closeThread(all = true)
+                                        else if (view.list.canScrollBackward) scope.launch { view.list.animateScrollToItem(0) }
+                                        else model.refresh()
+                                    },
+                                    icon = { Icon(icon, null) },
+                                    label = { Text(tab.title) },
+                                )
                             }
-                            NavigationBarItem(
-                                selected = view.tab == tab,
-                                onClick = { model.select(tab) },
-                                icon = { Icon(icon, null) },
-                                label = { Text(tab.title) },
-                                enabled = !model.busy,
-                            )
                         }
                     }
                 }
             }
         }
     }
+    val client = model.client
+    model.viewing?.let { if (client != null) Viewer(client, it) { model.viewing = null } }
+}
+
+/** Answers the opened post from anywhere in its conversation. */
+@Composable
+internal fun ReplyBar(client: tech.fatline.core.Client, home: tech.fatline.core.Home, tap: () -> Unit) = Row(
+    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).clip(CircleShape)
+        .background(MaterialTheme.colorScheme.surfaceVariant)
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = tap).heightIn(min = 48.dp).padding(horizontal = 8.dp),
+    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+) {
+    Avatar(client, home.me, 32)
+    Text("Post your reply", color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 /** Where a share goes, by exact host. Nothing is read or sent until someone chooses, writes and posts. */

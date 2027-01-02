@@ -21,7 +21,7 @@ data class Home(
     val polls: Boolean = false, val feedback: Boolean = false,
 )
 data class Device(val key: String, val name: String, val current: Boolean, val signedIn: Boolean, val added: Long)
-data class Line(val id: Long, val user: String, val text: String, val ends: Long, val reply: String?)
+data class Line(val id: Long, val user: String, val text: String, val ends: Long, val reply: String?, val fid: Long = 0, val time: Long = 0, val answered: String? = null)
 data class Entry(val post: Post, val label: String? = null, val nested: Boolean = false, override val at: Long = post.time) : ActivityRow
 /** [items] is every post in order. The feed’s [stacks] group the same posts into conversations. */
 data class Page(
@@ -183,7 +183,8 @@ class Client(private val account: Account) {
 
     fun lobby() = session.request("/lobby?here=1").rows("lines").map {
         Line(it.getLong("id"), it.getString("username"), it.getString("text"), it.getLong("ends"),
-            it.optJSONObject("reply")?.getString("text"))
+            it.optJSONObject("reply")?.getString("text"), it.getLong("fid"), it.getLong("time"),
+            it.optJSONObject("reply")?.optString("username")?.ifEmpty { null })
     }.filter { it.ends > now() }
 
     fun chat(text: String, reply: Long? = null) {

@@ -63,6 +63,7 @@ class WorkerTest {
             assertEquals("🌿 Hello @fern.", post.text)
             assertEquals(root, post.ref)
             assertTrue(client.image(post.images.single()).isNotEmpty())
+            assertTrue(post.ratios.getValue(post.images.single()) > 0)
             assertEquals(root, client.search("Hello").items.single().post.ref)
             assertEquals(root, client.search("", saved = listOf(root.hash)).items.single().post.ref)
             val reply = client.publish("Thread", reply = post)

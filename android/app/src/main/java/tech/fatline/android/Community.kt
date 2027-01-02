@@ -10,11 +10,12 @@ import tech.fatline.core.Post
 import tech.fatline.core.characters
 
 @Composable
-internal fun CommunityMenu(model: FatlineModel, member: Member, post: Post?, more: @Composable (close: () -> Unit) -> Unit = {}) {
+internal fun CommunityMenu(model: FatlineModel, member: Member, post: Post?,
+    opened: MutableState<Boolean> = remember(member.fid, post?.ref) { mutableStateOf(false) }, more: @Composable (close: () -> Unit) -> Unit = {}) {
     val api = requireNotNull(model.client)
     val other = member.fid != api.fid && member.fid in model.home?.members.orEmpty()
     key(api, member.fid, post?.ref) {
-        var menu by remember { mutableStateOf(false) }
+        var menu by opened
         var confirm by remember { mutableStateOf(false) }
         var reporting by remember { mutableStateOf(false) }
         val toggle = if (member.muted) "Unmute" else "Mute"

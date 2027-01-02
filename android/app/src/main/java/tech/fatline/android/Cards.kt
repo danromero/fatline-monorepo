@@ -2,6 +2,7 @@ package tech.fatline.android
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -14,6 +15,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tech.fatline.core.*
@@ -56,9 +58,10 @@ private fun Modifier.selectable(selected: Boolean, onClick: () -> Unit) =
     clickable(role = androidx.compose.ui.semantics.Role.RadioButton, onClick = onClick).semantics { this.selected = selected }
 
 @Composable
-internal fun Faces(client: Client, home: Home, fids: List<Long>) {
-    if (fids.isNotEmpty()) Row(Modifier.clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
-        fids.forEach { Avatar(client, home.members[it], 22) }
+internal fun Faces(client: Client, home: Home, fids: List<Long>, ring: Dp = 0.dp) {
+    // A ring of the page’s color keeps overlapping faces apart.
+    if (fids.isNotEmpty()) Row(Modifier.offset(x = -ring).clearAndSetSemantics {}, horizontalArrangement = Arrangement.spacedBy((-6).dp - ring * 2)) {
+        fids.forEach { Box(Modifier.background(MaterialTheme.colorScheme.background, CircleShape).padding(ring)) { Avatar(client, home.members[it], 22) } }
     }
 }
 
@@ -101,15 +104,15 @@ internal fun QuoteCard(client: Client, home: Home, quote: Quote, open: ((Ref) ->
             Column(Modifier.padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Avatar(client, home.members[post.ref.fid], 20)
-                    Text("@" + home.name(post.ref.fid), Modifier.weight(1f, fill = false), fontSize = 14.sp,
+                    Text(home.name(post.ref.fid), Modifier.weight(1f, fill = false), fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Quiet("· " + age(post.time))
+                    Ago(post.time, "· ")
                 }
                 if (post.text.isNotBlank()) Text(post.text, Modifier.padding(top = 4.dp), fontSize = 16.sp, lineHeight = 22.sp,
                     maxLines = 6, overflow = TextOverflow.Ellipsis)
                 post.images.firstOrNull()?.let {
                     Spacer(Modifier.height(8.dp))
-                    Picture(client, it, if (post.images.size == 1) "Quoted photo" else "First of ${post.images.size} quoted photos")
+                    Photo(client, it, if (post.images.size == 1) "Quoted photo" else "First of ${post.images.size} quoted photos", post.ratios[it])
                 }
             }
         }

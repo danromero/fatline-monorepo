@@ -158,8 +158,8 @@ class PageReader internal constructor(private val allowed: (URL) -> Boolean) {
     constructor() : this({ publicPage(it) && InetAddress.getAllByName(it.host).all(::publicAddress) })
 
     /** Null when the page can’t be read. */
-    fun read(url: String): LinkCard? = attempt {
-        val (end, bytes) = fetch(url, "text/html,application/xhtml+xml", 512 * 1024, truncate = true)
+    fun read(url: String, wanted: () -> Boolean = { true }): LinkCard? = attempt {
+        val (end, bytes) = fetch(url, "text/html,application/xhtml+xml", 512 * 1024, truncate = true, wanted)
         val text = (0..minOf(3, bytes.size)).firstNotNullOfOrNull { cut ->
             runCatching { bytes.decodeToString(0, bytes.size - cut, throwOnInvalidSequence = true) }.getOrNull()
         } ?: bytes.toString(Charsets.ISO_8859_1)
@@ -167,14 +167,16 @@ class PageReader internal constructor(private val allowed: (URL) -> Boolean) {
         PageText.parse(text, end).copy(url = url)
     }
 
-    fun picture(url: String): ByteArray? = attempt { fetch(url, "image/*", 10_000_000, truncate = false).second }
+    fun picture(url: String, wanted: () -> Boolean = { true }): ByteArray? =
+        attempt { fetch(url, "image/*", 10_000_000, truncate = false, wanted).second }
 
     private fun <T> attempt(block: () -> T): T? = try { block() } catch (_: IOException) { null } catch (_: RuntimeException) { null }
 
-    private fun fetch(start: String, accept: String, max: Int, truncate: Boolean): Pair<String, ByteArray> {
+    private fun fetch(start: String, accept: String, max: Int, truncate: Boolean, wanted: () -> Boolean): Pair<String, ByteArray> {
         val deadline = System.nanoTime() + 15_000_000_000
         var url = URL(start)
         repeat(6) {
+            if (!wanted()) throw IOException("No longer wanted")
             if (!allowed(url)) throw IOException("Not a public page")
             val connection = url.openConnection() as HttpURLConnection
             try {
@@ -196,6 +198,7 @@ class PageReader internal constructor(private val allowed: (URL) -> Boolean) {
                 connection.inputStream.use { input ->
                     while (out.size() < max || !truncate) {
                         if (System.nanoTime() > deadline) throw IOException("Too slow")
+                        if (!wanted()) throw IOException("No longer wanted")
                         val count = input.read(buffer)
                         if (count < 0) break
                         if (!truncate && count > max - out.size()) throw IOException("Too large")

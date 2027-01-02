@@ -4,6 +4,10 @@ import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -14,9 +18,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import tech.fatline.core.*
 import java.io.IOException
@@ -27,7 +35,7 @@ internal fun adminIntent(network: Network, url: String): Intent =
         .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
 
 internal enum class Tab(val title: String) {
-    FEED("Home"), ACTIVITY("Activity"), LOBBY("Chat"), ACCOUNT("Settings"),
+    FEED("Home"), ACTIVITY("Activity"), LOBBY("Lobby"), ACCOUNT("Settings"),
     MEMBERS("Members"), SEARCH("Search"), SAVED("Saved"),
 }
 
@@ -38,7 +46,17 @@ internal data class View(
     val stories: List<Post> = emptyList(),
     val lines: List<Line> = emptyList(),
     val devices: List<Device> = emptyList(),
+    /** Where this list is scrolled to. A new view starts at the top, and a copy stays where it is. */
+    val list: LazyListState = LazyListState(),
+    /** False until the network has answered, so an empty screen can say whether it is empty, loading or failed. */
+    val read: Boolean = true,
+    /** Replies opened in place, and whether all that an opened reply answers shows. They stay open while one is answered. */
+    val opened: SnapshotStateMap<Ref, Int> = mutableStateMapOf(),
+    val whole: MutableState<Boolean> = mutableStateOf(false),
 )
+
+/** What happens below the last post: read by itself near the end, or by a tap after a problem or an empty page. */
+internal enum class Older { READY, LOADING, FAILED, ASK }
 
 // Votes and previews can outlast the action that began them. One request at a time keeps a client’s state its own.
 private val turn = Mutex()
@@ -47,8 +65,6 @@ private suspend fun <T> io(block: () -> T): T = turn.withLock { withContext(Disp
 /** The network may or may not have a post that was sent. Sending the same signed post again is safe. */
 private class Unconfirmed : IOException()
 
-/** A photo another app or the picker no longer lets this app read, or that isn’t a picture. Nothing was sent. */
-private class Unreadable(cause: Exception) : Exception(cause)
 
 internal class FatlineModel(application: Application) : AndroidViewModel(application) {
     private val directory = Memberships(application)
@@ -70,6 +86,13 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         private set
     var home by mutableStateOf<Home?>(null)
         private set
+    /** Belongs to [client] and goes with it. */
+    var pictures by mutableStateOf<Pictures?>(null)
+        private set
+    var older by mutableStateOf(Older.READY)
+        private set
+    /** The list and the conversations this one was opened from, to go back to in place. */
+    private var under = emptyList<View>()
     var saved by mutableStateOf(false)
         private set
     var view by mutableStateOf(View())
@@ -82,6 +105,16 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
             if (value != null && value.author == null) value.author = client?.identity
             writing = value
         }
+    /** Closes what is being written, after asking if there is something to lose. */
+    fun leaveDraft() {
+        val draft = draft ?: return
+        if (busy) return
+        if (draft.written) draft.leaving = true else this.draft = null
+    }
+
+    var typed by mutableStateOf(Typed())
+        private set
+    var viewing by mutableStateOf<Viewing?>(null)
     var story by mutableStateOf<Post?>(null)
         private set
     var busy by mutableStateOf(false)
@@ -117,7 +150,6 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         }
         notice = when (e) {
             is Unconfirmed -> "Connection interrupted. Your post is still here, and trying again won’t post it twice."
-            is Unreadable -> "Couldn’t open that photo. Remove it and add it again."
             is SessionUnavailable -> "This phone lost access. Check the time and retry, or forget this account and sign in again."
             is android.content.ActivityNotFoundException -> "No browser could open this link. Check your default browser and try again."
             is Refused -> when (e.code) {
@@ -314,6 +346,7 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         saved = true
         reset()
         client = api
+        pictures = Pictures(api)
         if (!joined) io {
             api.join()
             vault.save(account, true)
@@ -326,10 +359,11 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         load(View())
     }
 
-    private suspend fun load(target: View, more: Boolean = false) {
-        val api = requireNotNull(client)
-        val cursor = if (more) target.page.next else null
-        val updated = io {
+    /** [cursor] continues [target], and without one this reads it from the start. */
+    private suspend fun read(api: Client, target: View, cursor: String? = null): View {
+        val (query, bookmarks) = query to bookmarks
+        val more = cursor != null
+        return io {
             when {
                 target.thread != null -> target.copy(page = api.thread(target.thread, cursor))
                 target.tab == Tab.FEED -> {
@@ -348,8 +382,18 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
                 else -> target.copy(devices = api.devices())
             }
         }
-        view = if (!more) updated else updated.copy(page = target.page.plus(updated.page))
+    }
+
+    private fun settled() {
         if (view.tab == Tab.FEED && view.thread == null) recent = view.page.items.map { it.post }
+    }
+
+    /** With [keep], posts already read stay below the newest ones, so nobody loses their place. */
+    private suspend fun load(target: View, keep: Boolean = false) {
+        val updated = read(requireNotNull(client), target)
+        view = (if (!keep) updated else updated.copy(page = updated.page.plus(target.page))).copy(read = true)
+        if (older != Older.LOADING) older = Older.READY
+        settled()
         story = story?.let { old -> view.stories.find { it.ref == old.ref } }
     }
 
@@ -365,16 +409,26 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     }
 
     private suspend fun verifyHome(api: Client) {
-        val attempt = generation
-        home = io { api.home() }
-        captureVerified = foreground && generation == attempt
+        do {
+            val attempt = generation
+            val read = io { api.home() }
+            if (client !== api) return
+            home = read
+            captureVerified = foreground && generation == attempt
+            // Turned or reopened while that was read: what it allowed is from before, so ask again.
+        } while (foreground && !captureVerified)
     }
+    private var checking: Job? = null
 
+    /** On screen again, or for the first time since the phone was turned. Nothing may be captured until this has passed. */
     fun revalidate() {
         foreground = true
         val api = client ?: return
-        if (home == null || busy) return
-        runAction { verifyHome(api) }
+        if (home == null || captureVerified) return
+        checking?.cancel()
+        checking = viewModelScope.launch {
+            try { verifyHome(api) } catch (e: CancellationException) { throw e } catch (e: Exception) { if (client === api) failed(e) }
+        }
     }
 
     var bookmarks by mutableStateOf<List<String>>(emptyList())
@@ -413,12 +467,85 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun select(tab: Tab) = runAction { load(View(tab)) }
-    fun thread(ref: Ref) = runAction { load(View(view.tab, thread = ref)) }
-    fun more() = runAction { load(view, true) }
+    /** Home as it was left further down, for coming back to. At the top there is no place to lose, so it is read again. */
+    private var place: View? = null
+
+    /** Shows where it goes at once and reads it there. Leaving before the answer arrives drops the answer. */
+    private fun open(target: View, before: () -> Unit = {}) {
+        if (busy) return
+        before()
+        view = target.copy(read = false)
+        older = Older.READY
+        runAction {
+            val from = view
+            val updated = read(requireNotNull(client), from)
+            // The same list, though a like or a vote may have arrived in it meanwhile.
+            if (view.list === from.list) {
+                view = updated.copy(read = true)
+                settled()
+            }
+        }
+    }
+
+    fun select(tab: Tab) {
+        if (busy) return
+        val leaving = if (view.thread == null) view else under.firstOrNull()
+        if (leaving?.tab == Tab.FEED && tab != Tab.FEED) place = leaving.takeIf { it.read && it.list.canScrollBackward }
+        val back = place?.takeIf { tab == Tab.FEED && view.tab != Tab.FEED }
+        if (tab == Tab.FEED) place = null
+        under = emptyList()
+        if (back != null) { view = back; older = Older.READY } else open(View(tab))
+    }
+
+    fun thread(ref: Ref) {
+        val from = view
+        if (from.thread != ref) open(View(from.tab, thread = ref)) { under += from }
+    }
+
+    /** Back to the conversation or list this was opened from, as it was, with what was seen since. With [all], to the list. */
+    fun closeThread(all: Boolean = false) {
+        if (busy && view.read) return
+        val seen = view.page.items.map { it.post }
+        val from = if (all) under.firstOrNull() else under.lastOrNull()
+        if (from == null) select(view.tab) else {
+            under = if (all) emptyList() else under.dropLast(1)
+            view = seen.fold(from) { to, post -> to.copy(page = to.page.with(post)) }
+        }
+    }
+
+    /**
+     * Reads the next page under this one. The screen stays usable, and only this same list takes the answer:
+     * not another tab, conversation, account or a fresh read.
+     */
+    fun older() {
+        val api = client ?: return
+        val from = view
+        val cursor = from.page.next ?: return
+        if (busy || older == Older.LOADING) return
+        older = Older.LOADING
+        viewModelScope.launch {
+            var then = Older.READY
+            try {
+                val next = read(api, from, cursor)
+                if (client === api && view.list === from.list && view.page.next == cursor) {
+                    val page = view.page.plus(next.page)
+                    // A page with nothing to show doesn’t lead to another by itself.
+                    if (page.items.size == view.page.items.size && page.events.size == view.page.events.size) then = Older.ASK
+                    view = view.copy(page = page)
+                    settled()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (client === api && view.list === from.list) {
+                    if (e is SessionUnavailable) failed(e) else then = Older.FAILED
+                }
+            } finally { older = then }
+        }
+    }
     fun refresh() = runAction {
         verifyHome(requireNotNull(client))
-        load(view)
+        load(view.copy(list = LazyListState(), read = true))
     }
 
     var audience by mutableStateOf<List<String>?>(null)
@@ -441,13 +568,10 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun like(post: Post) = runAction {
-        io { requireNotNull(client).like(post) }
-        load(view)
-    }
     fun delete(post: Post) = runAction {
         io { requireNotNull(client).delete(post) }
         story = null
+        place = null
         load(View(view.tab))
     }
 
@@ -458,27 +582,44 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     fun conversation(post: Post): List<Post> = if (view.thread != null) view.page.items.map { it.post }
         else view.page.stacks.find { stack -> stack.posts.any { it.ref == post.ref } }?.posts ?: listOf(post)
 
-    private fun replace(post: Post) { view = view.copy(page = view.page.with(post)) }
+    private fun replace(post: Post) {
+        view = view.copy(page = view.page.with(post), stories = view.stories.map { if (it.ref == post.ref) post else it })
+        place = place?.let { it.copy(page = it.page.with(post)) }
+        under = under.map { it.copy(page = it.page.with(post)) }
+        if (story?.ref == post.ref) story = post
+    }
 
-    private val votes = mutableMapOf<Ref, Int>()
-    /** Shows at once, then as the network has it. Only the last tap’s answer counts. */
-    fun vote(post: Post, option: Int) {
+    /** A tap that is still being sent, and the post as the network last had it. */
+    private class Tap(val before: Post)
+    private val taps = mutableMapOf<Ref, Tap>()
+
+    /** Shows at once, then as the network has it. Only the last tap’s answer counts, and when nothing got through the post goes back. */
+    private fun tap(post: Post, shown: Post, send: (Client) -> Unit) {
         val api = client ?: return
-        val poll = post.poll ?: return
-        if (busy || poll.voted == option) return
-        val tap = (votes[post.ref] ?: 0) + 1
-        votes[post.ref] = tap
-        replace(post.copy(poll = poll.voting(option, api.fid)))
+        if (busy) return
+        val tap = Tap(taps[post.ref]?.before ?: post)
+        taps[post.ref] = tap
+        replace(shown)
         viewModelScope.launch {
             var problem: Exception? = null
-            try { io { api.vote(post, option) } } catch (e: CancellationException) { throw e } catch (e: Exception) { problem = e }
-            val fresh = try { io { api.post(post.ref.hash) } } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            try { io { send(api) } } catch (e: CancellationException) { throw e } catch (e: Exception) { problem = e }
+            val fresh = if (post.story || taps[post.ref] !== tap) null
+                else try { io { api.post(post.ref.hash) } } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
             if (client !== api) return@launch
-            if (votes[post.ref] == tap) {
-                if (fresh != null) replace(fresh) else if (problem != null) replace(post)
+            if (taps[post.ref] === tap) {
+                taps -= post.ref
+                if (fresh != null) replace(fresh) else if (problem != null) replace(tap.before)
             }
             problem?.let(::failed)
         }
+    }
+
+    fun like(post: Post) = tap(post, post.copy(liked = !post.liked, likes = maxOf(0, post.likes + if (post.liked) -1 else 1))) { it.like(post) }
+
+    fun vote(post: Post, option: Int) {
+        val poll = post.poll ?: return
+        val fid = client?.fid ?: return
+        if (poll.voted != option) tap(post, post.copy(poll = poll.voting(option, fid))) { it.vote(post, option) }
     }
 
     var voters by mutableStateOf<Pair<Post, List<Voter>?>?>(null)
@@ -511,15 +652,42 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
     }
 
     private val reader = PageReader()
+    private val reading = Semaphore(2)
     /** This phone reads the page itself, as the iPhone app does. Nothing about the account goes with it. */
-    suspend fun readPage(draft: Draft, url: String) {
-        if (url in draft.cards) return
-        val (card, picture) = withContext(Dispatchers.IO) {
-            val card = reader.read(url)
-            card to card?.image?.let(reader::picture)
+    suspend fun readPage(draft: Draft, url: String): Preview {
+        draft.page?.takeIf { it.url == url }?.let { return it }
+        val page = reading.withPermit {
+            withContext(Dispatchers.IO) {
+                // An edited link’s page stops downloading.
+                val card = reader.read(url) { isActive }
+                val picture = card?.image?.let { reader.picture(it) { isActive } }
+                Preview(url, card ?: LinkCard(url), picture?.let { runCatching { Photos.jpeg(it) }.getOrNull() })
+            }
         }
-        if (picture != null) draft.pictures[url] = picture
-        draft.cards[url] = card ?: LinkCard(url)
+        if (draft.link == url) draft.page = page
+        return page
+    }
+
+    private val preparing = Semaphore(2)
+    fun attach(draft: Draft, uris: List<Uri>, maximum: Int) {
+        if (this.draft !== draft) return
+        val known = draft.photos.map { it.uri }
+        val added = uris.distinct().filter { it !in known }.map(::Attachment).take(maxOf(0, maximum - known.size))
+        draft.photos += added
+        prepare(draft, added)
+    }
+
+    private fun prepare(draft: Draft, photos: List<Attachment>) = photos.forEach { photo ->
+        viewModelScope.launch {
+            try {
+                preparing.withPermit {
+                    if (this@FatlineModel.draft !== draft || photo !in draft.photos) return@launch
+                    photo.jpeg = withContext(Dispatchers.IO) { Photos.jpeg(getApplication<Application>().contentResolver, photo.uri) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { photo.failed = true }
+        }
     }
 
     private fun sendPreviews(api: Client, draft: Draft, sent: Submission) {
@@ -528,15 +696,14 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         fun gone() = networks.none { it.host == api.network.host && it.fid == api.fid }
         viewModelScope.launch {
             try {
-                sent.links.forEach { readPage(draft, it) }
-                val pictures = sent.links.mapNotNull { url ->
-                    val bytes = draft.pictures[url] ?: return@mapNotNull null
-                    val image = withContext(Dispatchers.IO) { runCatching { Photos.jpeg(bytes) }.getOrNull() } ?: return@mapNotNull null
+                val pages = sent.links.map { readPage(draft, it) }
+                val pictures = pages.mapNotNull { page ->
+                    val image = page.picture ?: return@mapNotNull null
                     if (gone()) return@launch
-                    url to io { api.upload(image) }.substringAfterLast('/')
+                    page.url to io { api.upload(image) }.substringAfterLast('/')
                 }.toMap()
                 if (gone()) return@launch
-                if (io { api.sendPreviews(sent, sent.links.mapNotNull(draft.cards::get), pictures) }) {
+                if (io { api.sendPreviews(sent, pages.map { it.card }, pictures) }) {
                     val post = io { api.post(sent.ref.hash) }
                     if (post != null && client === api) replace(post)
                 }
@@ -604,21 +771,19 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
             return
         }
         story = null
-        draft = Draft(shared = item)
+        val shared = Draft(shared = item)
+        draft = shared
+        prepare(shared, shared.photos)
     }
 
     fun publish() = runAction {
         val value = requireNotNull(draft)
         val api = requireNotNull(client)
         require(value.author == api.identity)
-        val resolver = getApplication<Application>().contentResolver
         val content = value.content()
         val sent = try {
             val post = value.unsent?.takeIf { it.first == content }?.second ?: io {
-                val images = content.photos.map { photo ->
-                    val jpeg = try { Photos.jpeg(resolver, photo) } catch (e: CancellationException) { throw e } catch (e: Exception) { throw Unreadable(e) }
-                    api.upload(jpeg)
-                }
+                val images = content.photos.map { api.upload(requireNotNull(it.jpeg)) }
                 if (content.options != null) api.preparePoll(content.text, content.options)
                 else api.prepare(content.text, images, value.reply, value.story, content.quote, content.links, value.shared == null)
             }.also { value.unsent = content to it }
@@ -634,8 +799,23 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         sendPreviews(api, value, sent)
         draft = null
         story = null
-        load(if (value.story || value.reply == null || value.reply.story) View() else view)
+        under = emptyList()
+        place = null
+        val target = if (value.story || value.reply == null || value.reply.story) View() else view
+        load(target, keep = target === view && target.tab == Tab.FEED && target.thread == null)
     }
+    /** What others said since, while the Lobby is open. A read that fails is tried again soon, so it says nothing. */
+    suspend fun listen() {
+        val api = client ?: return
+        val from = view
+        if (busy || from.tab != Tab.LOBBY || !from.read) return
+        val lines = try { io { api.lobby() } } catch (e: CancellationException) { throw e } catch (e: SessionUnavailable) {
+            if (client === api) failed(e)
+            return
+        } catch (_: Exception) { return }
+        if (client === api && view.list === from.list && lines != view.lines) view = view.copy(lines = lines)
+    }
+
     fun chat(text: String, reply: Long?, sent: () -> Unit) = runAction {
         io { requireNotNull(client).chat(text.trim(), reply) }
         sent()
@@ -645,6 +825,8 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         require(api === client && home?.members?.get(member.fid) == member)
         io { api.setMuted(member.fid, !member.muted) }
         val tab = view.tab
+        under = emptyList()
+        place = null
         if (tab != Tab.ACCOUNT && tab != Tab.MEMBERS) view = View(tab)
         verifyHome(api)
         load(View(tab))
@@ -695,13 +877,19 @@ internal class FatlineModel(application: Application) : AndroidViewModel(applica
         audience = null
         voters = null
         recent = emptyList()
-        votes.clear()
+        taps.clear()
         sharing = null
+        pictures?.close()
+        pictures = null
+        under = emptyList()
+        place = null
         client = null
         home = null
         view = View()
         draft = null
         story = null
+        viewing = null
+        typed = Typed()
         reset()
     }
 }

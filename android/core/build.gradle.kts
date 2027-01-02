@@ -14,5 +14,6 @@ tasks.test {
     inputs.file("../../network/test/pq-vectors.json")
     inputs.file("../../network/test/push-vectors.json")
     inputs.file("../../network/test/poll-vectors.json")
+    inputs.file("../../network/test/picture-vectors.json")
     inputs.files(fileTree("../../network/src"), fileTree("../../network/web/src/lib"), fileTree("fixtures"))
 }

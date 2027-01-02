@@ -212,6 +212,8 @@ data class Post(
     val links: List<LinkCard>, val story: Boolean, val ends: Long?, val likes: Int, val liked: Boolean,
     val replies: Int, val seen: Boolean, val views: Int, val storyReply: Boolean,
     val quotes: List<Quote> = emptyList(), val poll: Poll? = null, val mentions: List<Long> = emptyList(),
+    /** Width over height of each of [images] the network gave a size for, so a picture has its place before it loads. */
+    val ratios: Map<String, Float> = emptyMap(),
 )
 
 /** A quoted post. Null when it was deleted, or when what the server sent isn’t what its author signed. */
@@ -328,6 +330,7 @@ internal class Verifier(private val network: Network, private val lookup: (Strin
         val reply = row.optJSONObject("storyReply")
         if (reply != null) require(Ref(reply.getLong("fid"), reply.getString("hash")) in embeds)
         val images = mutableListOf<String>()
+        val ratios = mutableMapOf<String, Float>()
         val links = mutableListOf<LinkCard>()
         val quotes = mutableListOf<Quote>()
         var index = if (options == null) 0 else embeds.size
@@ -346,7 +349,10 @@ internal class Verifier(private val network: Network, private val lookup: (Strin
                     "image" -> {
                         val id = url.substringAfterLast('/')
                         require(url == network.image(id))
-                        images.add(network.media(embed.getString("src"), id))
+                        val source = network.media(embed.getString("src"), id)
+                        images.add(source)
+                        val (width, height) = embed.optInt("width") to embed.optInt("height")
+                        if (width > 0 && height > 0) ratios[source] = (width.toFloat() / height).coerceIn(0.1f, 10f)
                     }
                     "link" -> {
                         require(url.startsWith("https://"))
@@ -366,7 +372,7 @@ internal class Verifier(private val network: Network, private val lookup: (Strin
             if (story) stamp + epoch + 86400 else if (row.isNull("ends")) null else row.getLong("ends"),
             row.optInt("likes"), row.optBoolean("liked"), row.optInt("replies"),
             row.optBoolean("seen"), row.optInt("views"), reply != null,
-            quotes, poll, mentions.distinct(),
+            quotes, poll, mentions.distinct(), ratios,
         )
     }
 }

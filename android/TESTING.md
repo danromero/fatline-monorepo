@@ -61,6 +61,34 @@ On a physical Galaxy, browser passkey sign-in, posting a photo, publishing and v
 5. With two networks saved, share from another app with Fatline closed, then open. Each time it must ask which network, and the post must appear only there. Cancel once. Make the chosen network unreachable and check that the choice returns with nothing sent. Start a draft, share again and check that the draft stays. With one network saved, a share opens the composer directly.
 6. Vote, then switch networks straight away. The vote must land on the network that has the poll. Check that a muted member leaves Home, mention suggestions and Activity, and that Activity still lists people who joined beside replies.
 
+## Long feed regression cases
+
+Use a disposable network with at least 150 posts and 40 photos of different shapes, and delay feed pages by about a second and pictures by about a third of one.
+
+1. Flick down hard, again and again. The list should keep going over each page boundary, and rows on screen shouldn’t change height as photos arrive.
+2. Flick back up. Photos should be there at once, and the server should see no new requests for recent ones.
+3. Far down the list, like a post, open a conversation and go back, and turn the phone. The same post should stay in the same place. Refresh returns to the top.
+4. Make a page fail. The list should say so once and wait for a tap.
+5. Switch networks while a page and photos are loading, then revoke the session from elsewhere and refresh. Nothing from the first network should appear or stay.
+
+`PicturesTest` covers sharing one download, the memory limit and closing a session. `PostingUiTest` covers stable rows when a page is added.
+
+## Draft and screenshot regression cases
+
+1. Share a photo from an app that answers with another picture each time it is asked. It should be opened once, and the post should have the picture the composer showed.
+2. Edit a draft’s link a dozen times, letting each preview load. The draft should hold one preview, and none once the link is gone.
+3. Where you may take screenshots, turn the phone. They should be blocked until the network answers, then allowed again. Where you may not, they should stay blocked. Repeat with a slow network, turning again before it answers.
+
+## Navigation and typing regression cases
+
+1. Open a conversation, then a reply inside it. Back should go one conversation at a time. Tapping **Home** should go straight to the list, tapping it again to the top, and again should refresh.
+2. On a slow network, open a conversation and go back before it loads. It should not appear later. Turn the network off and open Activity: it should say it couldn’t load and offer **Try again**, not that it is empty.
+3. Turn the phone while typing in the Lobby, a search and your profile. The text should stay. Switch networks: none of it should follow.
+4. Leave a draft with something in it. It should ask first. An empty one should just close.
+5. Open a photo, zoom, turn the phone and swipe it away. The list should be where it was. Check that screenshots stay blocked there where the network blocks them.
+
+`PostingUiTest` covers Back, a failed load and leaving a draft. Check the rest on a device.
+
 ## Review order
 
 Review the JVM protocol and tests against [NETWORK.md](../docs/NETWORK.md) and [the Apple verifier](../apple/Shared/NetworkSignatures.swift). Check the merged manifest and runtime dependencies. The only dedicated crypto library is `org.bouncycastle:bcprov-jdk18on:1.87`, used through its lightweight APIs for Ed25519, ML-DSA-65 and BLAKE3. Do not replace Android’s global providers. Verify the upstream signing vectors and run the Worker integration test for any dependency update.

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.net.Uri
 import android.os.Looper
 import androidx.activity.ComponentActivity
@@ -26,6 +27,9 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
+import androidx.compose.runtime.*
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -37,7 +41,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 
-/** Synthetic members on a host that doesn’t exist. Nothing here makes a request. */
+/** Synthetic members on a host that can’t exist (.example is reserved), so nothing sent here arrives anywhere. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], qualifiers = "w400dp-h900dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -113,8 +117,9 @@ class PostingUiTest {
         fun rules(from: Float, to: Float) = (from.toInt()..to.toInt()).count { image.getPixel(image.width - 3, it) != image.getPixel(image.width - 3, 2) }
         assertEquals(0, rules(top(root.text), top(nested.text)))
         assertTrue(rules(top(nested.text), top(other.text)) > 0)
-        app.onNodeWithText("Reply · 2").assertExists()
-        app.onAllNodesWithText("Reply", useUnmergedTree = true).onFirst().getUnclippedBoundsInRoot().let { assertEquals(left(root.text).value, it.left.value, 1f) }
+        // The count is read out with its action, and the icon starts where the text does: 12 dp into its touch area.
+        app.onAllNodesWithContentDescription("Reply").onFirst().assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "2 replies"))
+            .assertHeightIsAtLeast(44.dp).getUnclippedBoundsInRoot().let { assertEquals(left(root.text).value - 12, it.left.value, 1f) }
         app.onAllNodesWithText("Replying to", substring = true).assertCountEquals(0)
     }
 
@@ -123,8 +128,46 @@ class PostingUiTest {
         val model = model(View(thread = root.ref, page = page))
         show { Feed(model, home, now()) }
         listOf(root, reply, nested, sibling).forEach { app.onNodeWithText(it.text).assertExists() }
-        assertEquals(left(root.text), left(nested.text))
+        // The opened post has the whole width. What answers it lines up in one column.
+        assertEquals(16.dp, left(root.text))
+        assertEquals(left(reply.text), left(nested.text))
+        assertEquals(left(reply.text), left(sibling.text))
         shot("conversation")
+    }
+
+    private fun long(range: IntRange) = Page(range.map { Entry(post(it, "Long $it")) }, null, 0,
+        stacks = range.map { post(it, "Long $it") }.map { Stack(it, emptyList(), emptyList(), id = it.ref) })
+
+    @Test fun aPageAddedBelowMovesNothing() {
+        val first = long(1..40)
+        val view = View(page = first)
+        val model = model(view)
+        show { Feed(model, home, now()) }
+        app.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Long 20"))
+        val before = app.onNodeWithText("Long 20").getUnclippedBoundsInRoot().top
+        app.runOnIdle { model.show(client(), home, view.copy(page = first.plus(long(35..90)))) }
+        assertEquals(before, app.onNodeWithText("Long 20").getUnclippedBoundsInRoot().top)
+        // Newer posts above don’t either: what someone was reading stays under their eyes.
+        app.runOnIdle { model.show(client(), home, view.copy(page = long(100..103).plus(first))) }
+        assertEquals(before, app.onNodeWithText("Long 20").getUnclippedBoundsInRoot().top)
+    }
+
+    @Test fun aRepeatedPostDoesNotStopTheList() {
+        val twice = Stack(root, emptyList(), listOf(reply, reply), id = root.ref)
+        val page = Page(listOf(Entry(root), Entry(reply)), null, 0, stacks = listOf(twice, twice, Stack(reply, emptyList(), emptyList(), id = root.ref)))
+        val model = model(View(page = page))
+        show { Feed(model, home, now()) }
+        app.onAllNodesWithText(reply.text).onFirst().assertExists()
+    }
+
+    @Test fun aPhotoHasItsPlaceBeforeItLoads() {
+        val image = "https://pine.example/media/a/display?e=1&s=1"
+        val page = Page(listOf(Entry(post(1, "Photo").copy(images = listOf(image), ratios = mapOf(image to 2f))), Entry(other)), null, 0)
+        val model = model(View(tab = Tab.SEARCH, page = page))
+        show { Feed(model, home, now()) }
+        val gap = app.onNodeWithText(other.text).getUnclippedBoundsInRoot().top - app.onNodeWithText("Photo").getUnclippedBoundsInRoot().top
+        // 312 dp beside the avatar at 2:1, over the row’s own text and buttons.
+        assertTrue("$gap", gap.value > 156 + 80 && gap.value < 156 + 170)
     }
 
     @Test fun manyRepliesOpenInPlace() {
@@ -164,8 +207,8 @@ class PostingUiTest {
         model.draft = Draft()
         show { model.draft?.let { Composer(model, home, it) } }
         app.onNodeWithText("Post").assertIsNotEnabled()
-        app.onNodeWithText("Add poll").performClick()
-        app.onNodeWithText("Add photo").assertDoesNotExist()
+        app.onNodeWithContentDescription("Add poll").performClick()
+        app.onNodeWithContentDescription("Add photo").assertDoesNotExist()
         app.onNode(hasSetTextAction() and hasText("Option 1")).performTextInput("Tartine")
         app.onNode(hasSetTextAction() and hasText("Option 2")).performTextInput("Zuni")
         app.onNodeWithText("Post").assertIsNotEnabled()
@@ -175,7 +218,7 @@ class PostingUiTest {
         assertEquals(listOf("Tartine", "Zuni"), model.draft!!.content().options)
         app.runOnIdle { model.draft!!.options[1] = "  " }
         app.onNodeWithText("Post").assertIsNotEnabled()
-        app.onNodeWithText("Remove poll").performClick()
+        app.onNodeWithContentDescription("Remove poll").performClick()
         assertNull(model.draft!!.content().options)
     }
 
@@ -183,7 +226,7 @@ class PostingUiTest {
         val model = model()
         model.draft = Draft(reply = root.copy(ref = Ref(2, root.ref.hash)))
         show { model.draft?.let { Composer(model, home, it) } }
-        app.onNodeWithText("Add poll").assertDoesNotExist()
+        app.onNodeWithContentDescription("Add poll").assertDoesNotExist()
         app.runOnIdle { model.draft!!.text = TextFieldValue("Thanks @re", TextRange(10)) }
         app.onNodeWithText("@moss").performClick()
         assertEquals("Thanks @moss " to TextRange(13), model.draft!!.text.let { it.text to it.selection })
@@ -213,6 +256,71 @@ class PostingUiTest {
         val shared = Draft(shared = Shared("@moss https://pine.example/p/${root.ref.hash}"))
         assertNull(shared.quotable(client().network))
         assertTrue(shared.plain)
+    }
+
+    /** Answers with another photo each time, red first, as any app sharing one may. */
+    class Changing : android.content.ContentProvider() {
+        var opened = 0
+        override fun onCreate() = true
+        override fun openFile(uri: Uri, mode: String): android.os.ParcelFileDescriptor {
+            val file = File(context!!.cacheDir, "changing${++opened}.png")
+            val image = Bitmap.createBitmap(300, 200, Bitmap.Config.ARGB_8888).also { it.eraseColor(if (opened == 1) Color.RED else Color.BLUE) }
+            file.outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            return android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        override fun getType(uri: Uri) = "image/png"
+        override fun query(uri: Uri, a: Array<String>?, b: String?, c: Array<String>?, d: String?) = null
+        override fun insert(uri: Uri, values: android.content.ContentValues?) = null
+        override fun delete(uri: Uri, a: String?, b: Array<String>?) = 0
+        override fun update(uri: Uri, values: android.content.ContentValues?, a: String?, b: Array<String>?) = 0
+    }
+
+    private fun until(done: () -> Boolean) {
+        val end = System.nanoTime() + 5_000_000_000
+        while (!done()) { assertTrue(System.nanoTime() < end); shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(10) }
+    }
+
+    @Test fun aPhotoIsReadOnceAndWhatShowsIsWhatIsSent() {
+        val provider = Robolectric.buildContentProvider(Changing::class.java).create("changing.example").get()
+        val model = model()
+        model.share(Shared("Look", photo = Uri.parse("content://changing.example/1")))
+        val draft = model.draft!!
+        assertFalse("nothing is posted before its photo is ready", draft.ready(1024))
+        until { draft.photos.single().jpeg != null }
+        assertTrue(draft.ready(1024))
+        show { Composer(model, home, draft) }
+        app.onNodeWithContentDescription("Remove photo 1").assertExists()
+        val sent = draft.content().photos.single().jpeg!!
+        assertEquals(1, provider.opened)
+        assertSame("a retry sends the same bytes", sent, draft.content().photos.single().jpeg)
+        assertTrue(Color.red(Photos.decode(sent, 240).getPixel(5, 5)) > 200)
+        model.draft = Draft()
+        model.attach(draft, listOf(Uri.parse("content://changing.example/2")), 4)
+        assertEquals("a dropped draft takes nothing", 1, draft.photos.size)
+    }
+
+    @Test fun aPhotoThatCannotBeReadHoldsThePostUntilItIsRemoved() {
+        val model = model()
+        model.share(Shared("Look", photo = Uri.parse("content://nobody.example/1")))
+        val draft = model.draft!!
+        until { draft.photos.single().failed }
+        show { Composer(model, home, draft) }
+        app.onNodeWithText("Couldn’t open this photo").assertExists()
+        app.onNodeWithText("Post").assertIsNotEnabled()
+        app.onNodeWithContentDescription("Remove photo 1").performClick()
+        app.onNodeWithText("Post").assertIsEnabled()
+    }
+
+    @Test fun anEditedLinkLetsItsPreviewGo() {
+        val model = model()
+        val draft = Draft().also { it.text = TextFieldValue("See https://a.example/1"); model.draft = it }
+        draft.page = Preview("https://a.example/1", LinkCard("https://a.example/1", "First page"), ByteArray(1000))
+        show { Composer(model, home, draft) }
+        app.onNodeWithText("First page").assertExists()
+        app.runOnIdle { draft.text = TextFieldValue("No link now") }
+        app.waitForIdle()
+        assertNull(draft.page)
+        app.onNodeWithText("First page").assertDoesNotExist()
     }
 
     @Test fun withSeveralNetworksAShareWaitsForAChoice() {
@@ -255,20 +363,118 @@ class PostingUiTest {
         val model = model(View(Tab.SEARCH, page = page))
         show { Feed(model, home, now()) }
         app.onNodeWithContentDescription("More for @sage’s post").performClick()
-        listOf("Copy link", "Save post", "Mute @sage", "Report post").forEach { app.onNodeWithText(it).assertExists() }
+        listOf("Copy link", "Mute @sage", "Report post").forEach { app.onNodeWithText(it).assertExists() }
         app.onNodeWithText("Delete").assertDoesNotExist()
         app.onNodeWithText("Copy link").performClick()
         app.onNodeWithContentDescription("More for @fern’s post").performClick()
         app.onNodeWithText("Delete").assertExists()
         app.onNodeWithText("Report post").assertDoesNotExist()
+        app.onAllNodesWithContentDescription("Save post").assertCountEquals(2)
+    }
+
+    @Test fun holdingAPostOpensItsMenu() {
+        val model = model(View(Tab.SEARCH, page = Page(listOf(Entry(other)), null, 0)))
+        show { Feed(model, home, now()) }
+        app.onNodeWithText(other.text).performTouchInput { longClick() }
+        app.onNodeWithText("Copy link").assertExists()
+        assertNull(model.view.thread)
+    }
+
+    @Test fun likesThatNeverArriveGoBackToHowTheyWere() {
+        val model = model()
+        model.show(client(), home, View(page = Page(listOf(Entry(other)), null, 0)))
+        // Two quick taps with no network: the second must not settle on what the first one only hoped for.
+        app.runOnIdle {
+            model.like(other)
+            val liked = model.view.page.items.single().post
+            assertTrue(liked.liked && liked.likes == 1)
+            model.like(liked)
+            assertEquals(other, model.view.page.items.single().post)
+            model.like(model.view.page.items.single().post)
+        }
+        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); model.notice != null && !model.view.page.items.single().post.liked }
+        assertEquals(other, model.view.page.items.single().post)
+    }
+
+    @Test fun aScreenThatCouldNotLoadSaysSoAndCanBeLeft() {
+        val feed = View(page = Page(listOf(Entry(other)), null, 0))
+        val model = model(feed)
+        show { Feed(model, home, now()) }
+        app.runOnIdle {
+            model.thread(other.ref)
+            // It opens at once, and Back works before the network answers.
+            assertEquals(other.ref, model.view.thread)
+            model.closeThread()
+            assertEquals(feed.page.items, model.view.page.items)
+        }
+        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy }
+        // What was left behind doesn’t come back over the list.
+        assertNull(model.view.thread)
+        app.runOnIdle { model.select(Tab.ACTIVITY) }
+        app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy }
+        app.onNodeWithText("Couldn’t load this").assertExists()
+        app.onNodeWithText("Try again").assertIsEnabled()
+        app.onNodeWithText("All caught up").assertDoesNotExist()
+    }
+
+    @Test fun leavingADraftAsksOnlyWhenThereIsSomethingToLose() {
+        val model = model()
+        model.draft = Draft()
+        show { model.draft?.let { Composer(model, home, it) } }
+        app.onNodeWithContentDescription("Discard").performClick()
+        app.runOnIdle { assertNull(model.draft); model.draft = Draft().also { it.text = TextFieldValue("Half a thought") } }
+        app.onNodeWithContentDescription("Discard").performClick()
+        app.onNodeWithText("Cancel").performClick()
+        app.runOnIdle { assertEquals("Half a thought", model.draft!!.text.text) }
+        app.onNodeWithContentDescription("Discard").performClick()
+        app.onNodeWithText("Discard").performClick()
+        app.runOnIdle { assertNull(model.draft) }
+    }
+
+    @Test fun backGoesOneConversationAtATime() {
+        val model = model(View(page = Page(listOf(Entry(root)), null, 0)))
+        fun settle() = app.waitUntil(10_000) { shadowOf(Looper.getMainLooper()).idle(); !model.busy }
+        show { Feed(model, home, now()) }
+        app.runOnIdle { model.thread(root.ref) }; settle()
+        app.runOnIdle { model.thread(reply.ref) }; settle()
+        assertEquals(reply.ref, model.view.thread)
+        app.runOnIdle { model.closeThread(); assertEquals(root.ref, model.view.thread) }
+        app.runOnIdle { model.thread(reply.ref); model.closeThread(all = true); assertNull(model.view.thread) }; settle()
+    }
+
+    @Test fun repliesOpenedInPlaceStayOpenWhileOneIsAnswered() {
+        val page = Page(listOf(Entry(root)) + (10..14).map { Entry(post(it, "Under it $it", 2, if (it == 10) root else post(it - 1, "", 2))) }.map { it.copy(nested = true) }, null, 0)
+        val model = model(View(thread = root.ref, page = page))
+        var writing by mutableStateOf(false)
+        show { if (!writing) Feed(model, home, now()) }
+        app.runOnIdle { model.view.opened[root.ref] = 2; model.view.whole.value = true }
+        app.runOnIdle { writing = true }
+        app.runOnIdle { writing = false }
+        app.runOnIdle { assertEquals(2, model.view.opened[root.ref]); assertTrue(model.view.whole.value) }
+    }
+
+    @Test fun lobbyLinesAreGroupedAndAnswered() {
+        fun line(id: Long, fid: Long, text: String, at: Long) = Line(id, if (fid == 1L) "fern" else "moss", text, now() + 9000, null, fid, now() - at)
+        val model = model(View(Tab.LOBBY, lines = listOf(line(1, 2, "Anyone up?", 900), line(2, 2, "Kettle’s on", 200), line(3, 2, "Come by", 100), line(4, 1, "On my way", 50))))
+        show { Lobby(model, now()) }
+        // Two runs of theirs, since the first line was long before. Yours has no name.
+        app.onAllNodesWithText("moss", useUnmergedTree = true).assertCountEquals(2)
+        app.onAllNodesWithText("fern", useUnmergedTree = true).assertCountEquals(0)
+        app.onNodeWithContentDescription("Send").assertIsNotEnabled()
+        app.onNodeWithText("Kettle’s on").performClick()
+        app.onNodeWithText("Replying to moss").assertExists()
+        assertEquals(2L, model.typed.answering!!.id)
+        app.onNode(hasSetTextAction()).performTextInput("Save me a cup")
+        app.onNodeWithContentDescription("Send").assertIsEnabled()
+        shot("lobby")
     }
 
     @Test fun activityKeepsJoinsBesideReplies() {
         val page = Page(listOf(Entry(reply, "Replied to you")), null, 0, listOf(Join(3, "sage", now() - 10)), 0)
         val model = model(View(Tab.ACTIVITY, page = page.plus(Page(emptyList(), null, 0, listOf(Join(2, "moss", 5))))))
         show { Feed(model, home, now()) }
-        app.onNodeWithText("@sage joined").assertExists()
-        app.onNodeWithText("@moss joined").assertExists()
+        app.onNodeWithText("sage joined").assertExists()
+        app.onNodeWithText("moss joined").assertExists()
         app.onNodeWithText("Replied to you").assertExists()
         shot("activity")
     }

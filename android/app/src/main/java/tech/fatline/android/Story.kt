@@ -92,7 +92,7 @@ internal fun Story(model: FatlineModel, home: Home, post: Post, clock: Long) {
                     Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Avatar(client, member, 36)
                         Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                            Text("@" + (member?.username ?: "member"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(member?.username ?: "Member", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("${age(post.time)} · ${position + 1} of ${group.size}", color = Color.LightGray, fontSize = 13.sp)
                         }
                         TextButton({ paused = !paused }) { Text(if (paused) "Play" else "Pause") }
