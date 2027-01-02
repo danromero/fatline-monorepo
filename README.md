@@ -2,7 +2,7 @@
 
 A private network in a box: a small social network on a server of your own, for people you know. Everyone in one can read everyone else, and nobody outside can read anything. It's invite only, and a network you host keeps its own usernames and sign-ins.
 
-Each network serves its own web app, for computers. There's also an iPhone app, for iOS 27 or later. **The copy of it on TestFlight only opens networks Fatline has approved,** so for a network of your own, use the web app or build your own copy. There's no Android app.
+Each network serves its own web app, for computers. There's also an iPhone app, for iOS 27 or later. **The copy of it on TestFlight only opens networks Fatline has approved,** so for a network of your own, use the web app or build your own copy. An experimental [Android client](android/README.md) supports network-local passkeys.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/home-dark.webp">
@@ -46,7 +46,7 @@ cd fatline-monorepo/network
 
 `deploy.sh` signs in to Cloudflare, makes the database and picture bucket, deploys the server and web app, checks them, and prints a link. Open it in your computer's browser to become the network's admin. `npm run admin` then opens the admin pages, where you make invites. Pictures need R2, which Cloudflare adds to an account with a card but doesn't charge for under 10 GB.
 
-**On phones:** you and your members read and post from a computer. For iPhones, build your own copy of the app, which takes a paid Apple Developer account, and your own relay for notifications ([how](network/SETUP.md#on-an-iphone)).
+**On phones:** Android members can [build the app](android/README.md) and sign in after joining on a computer. For iPhones, build your own copy of the app, which takes a paid Apple Developer account, and your own relay for notifications ([how](network/SETUP.md#on-an-iphone)).
 
 [network/SETUP.md](network/SETUP.md) has every step, option and fix, written so you can hand it to a coding agent.
 
