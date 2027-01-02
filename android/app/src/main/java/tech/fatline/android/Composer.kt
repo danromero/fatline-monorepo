@@ -42,6 +42,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import tech.fatline.core.*
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Composer(model: FatlineModel, home: Home, draft: Draft) {
     val client = requireNotNull(model.client)
@@ -162,18 +163,24 @@ internal fun Composer(model: FatlineModel, home: Home, draft: Draft) {
         }
     }
     HorizontalDivider()
-    // Rides on the keyboard, so adding and counting never need it closed.
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 4.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (!draft.polling && draft.photos.size < maximum && draft.shared == null) IconButton({
-            val request = PickVisualMediaRequest(PickVisualMedia.ImageOnly)
-            if (maximum - draft.photos.size == 1) single.launch(request) else multiple.launch(request)
-        }, enabled = !model.busy) { Icon(painterResource(R.drawable.photo), "Add photo") }
-        if (draft.polling || draft.canPoll(home)) IconToggleButton(draft.polling, { draft.polling = it }, enabled = !model.busy,
-            colors = IconButtonDefaults.iconToggleButtonColors(checkedContentColor = MaterialTheme.colorScheme.secondary)) {
-            Icon(painterResource(R.drawable.poll), if (draft.polling) "Remove poll" else "Add poll")
+    // Rides on the keyboard, so adding and counting never need it closed. Large text moves the count to a line of its own.
+    FlowRow(Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 2.dp, bottom = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.heightIn(min = 48.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
+            if (!draft.polling && draft.photos.size < maximum && draft.shared == null) FilledTonalButton({
+                val request = PickVisualMediaRequest(PickVisualMedia.ImageOnly)
+                if (maximum - draft.photos.size == 1) single.launch(request) else multiple.launch(request)
+            }, enabled = !model.busy, contentPadding = ButtonDefaults.ButtonWithIconContentPadding) {
+                Icon(painterResource(R.drawable.photo), null, Modifier.size(20.dp))
+                Text("Add photo", Modifier.padding(start = 8.dp), maxLines = 1)
+            }
+            if (draft.polling || draft.canPoll(home)) IconToggleButton(draft.polling, { draft.polling = it }, enabled = !model.busy,
+                colors = IconButtonDefaults.iconToggleButtonColors(checkedContentColor = MaterialTheme.colorScheme.secondary)) {
+                Icon(painterResource(R.drawable.poll), if (draft.polling) "Remove poll" else "Add poll")
+            }
         }
-        Spacer(Modifier.weight(1f))
-        Text("$length / $limit", fontSize = 13.sp, color = if (length > limit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("$length / $limit", Modifier.padding(horizontal = 4.dp, vertical = 2.dp), maxLines = 1,
+            fontSize = 13.sp, color = if (length > limit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
     }
 }

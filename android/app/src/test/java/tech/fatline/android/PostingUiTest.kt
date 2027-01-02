@@ -209,7 +209,7 @@ class PostingUiTest {
         show { model.draft?.let { Composer(model, home, it) } }
         app.onNodeWithText("Post").assertIsNotEnabled()
         app.onNodeWithContentDescription("Add poll").performClick()
-        app.onNodeWithContentDescription("Add photo").assertDoesNotExist()
+        app.onNodeWithText("Add photo").assertDoesNotExist()
         app.onNode(hasSetTextAction() and hasText("Option 1")).performTextInput("Tartine")
         app.onNode(hasSetTextAction() and hasText("Option 2")).performTextInput("Zuni")
         app.onNodeWithText("Post").assertIsNotEnabled()
@@ -457,6 +457,23 @@ class PostingUiTest {
         app.onNodeWithText("Pine").assertExists()
         app.onNodeWithText("pine.example").assertExists()
         app.onNodeWithContentDescription("Opening Pine").assertExists()
+    }
+
+    @Test fun addPhotoIsNamedInPostsAndRepliesUntilThereIsNoRoom() {
+        val model = model()
+        model.draft = Draft()
+        show { model.draft?.let { Composer(model, home, it) } }
+        fun offered() = app.onAllNodesWithText("Add photo").fetchSemanticsNodes().size
+        for (draft in listOf(Draft(), Draft(reply = other))) {
+            app.runOnIdle { model.draft = draft }
+            app.onNodeWithText("Add photo").assertHasClickAction().assertIsEnabled().assertTouchHeightIsEqualTo(48.dp)
+            app.runOnIdle { draft.photos = List(home.pictures - 1) { Attachment(Uri.parse("content://a.example/$it")) } }
+            assertEquals("room for one more", 1, offered())
+            app.runOnIdle { draft.photos += Attachment(Uri.parse("content://a.example/last")) }
+            assertEquals("no room", 0, offered())
+            app.onNodeWithContentDescription("Remove photo 1").performScrollTo().performClick()
+            assertEquals("room again", 1, offered())
+        }
     }
 
     @Test fun leavingADraftAsksOnlyWhenThereIsSomethingToLose() {
